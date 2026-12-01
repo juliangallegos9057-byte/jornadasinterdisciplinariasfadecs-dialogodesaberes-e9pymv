@@ -1,8 +1,8 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
-import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from 'firebase/auth';
-import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, addDoc, query, orderBy, limit, onSnapshot, serverTimestamp, doc, setDoc, deleteDoc, updateDoc, getDocs } from 'firebase/firestore';
+import { getFirestore, collection, addDoc, query, orderBy, limit, onSnapshot, serverTimestamp, doc, setDoc, deleteDoc, updateDoc, getDocs } from 'firebase/firestore';
+import { getFirestore, collection, addDoc, query, where, orderBy, limit, onSnapshot, serverTimestamp, doc, getDoc, setDoc, deleteDoc, updateDoc, getDocs, deleteField } from 'firebase/firestore';
 
 // 1. Configuracion de Firebase
 const firebaseConfig = {
@@ -16,16 +16,8 @@ const firebaseConfig = {
 };
 
 const app = initializeApp(firebaseConfig);
-initializeAppCheck(app, {
-  provider: new ReCaptchaEnterpriseProvider('6LebdTEuAAAAAPzoszHSf4x-HKznhUCBnONCTHur'),
-  isTokenAutoRefreshEnabled: true
-});
 const auth = getAuth(app);
-const db = initializeFirestore(app, {
-  localCache: persistentLocalCache({
-    tabManager: persistentMultipleTabManager()
-  })
-});
+const db = getFirestore(app);
 const provider = new GoogleAuthProvider();
 
 // Enlaces de Google Drive y Google Docs
@@ -55,45 +47,17 @@ const DEFAULT_SALAS_CHAT_DOC_URL = [
 
 const MAX_MSG_LENGTH = 1000;
 const LIVE_CHAT_LIMIT = 150;
-const NEWS_CACHE_TTL_MS = 15 * 60 * 1000;
+const NEWS_CACHE_TTL_MS = 30 * 60 * 1000;
 const AUTO_ARCHIVE_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const NEWS_STORAGE_KEY = "jifadecs_2027_rss_cache_v4";
+const NEWS_STORAGE_KEY = "jifadecs_2027_rss_cache_v3";
 const ARCHIVE_CHECK_STORAGE_KEY = "jifadecs_2027_last_archive_check_v3";
-
-const INFOLEG_DATASET_URL = 'https://datos.jus.gob.ar/dataset/base-de-datos-legislativos-infoleg';
-const SAIJ_DATASET_URL = 'https://datos.jus.gob.ar/dataset/base-saij-de-normativa-provincial';
-const INFOLEG_METADATA_URL = 'https://github.com/datos-justicia-argentina/Base-de-datos-legislativos-infoleg/blob/master/Base-de-datos-legislativos-Infoleg-metadata.md';
-const SOURCES_DRIVE_FOLDER_URL = [
-  'https://drive.google.com/drive/folders/',
-  '1KWoAxD2BYQkE6HkZF1eLGEEzsbsc',
-  'GVIb?usp=sharing'
-].join('');
-const ACCESS_TO_INFO_URL = 'https://www.argentina.gob.ar/normativa/nacional/ley-27275-265949/texto';
-
-const norpatagoniaPortals = [
-  {
-    province: 'Río Negro',
-    links: [
-      { label: 'Digesto Jurídico', url: 'https://web.legisrn.gov.ar/digesto' },
-      { label: 'Legislación', url: 'https://web.legisrn.gov.ar/legislativa/legislacion' }
-    ]
-  },
-  {
-    province: 'Neuquén',
-    links: [
-      { label: 'Legislación del Poder Judicial', url: 'https://www.jusneuquen.gov.ar/legislacion/' },
-      { label: 'Boletines Oficiales', url: 'https://boficial.neuquen.gov.ar/Boletines' },
-      { label: 'Legislatura del Neuquén', url: 'https://www.legislaturaneuquen.gob.ar/' }
-    ]
-  }
-];
 
 const ADMIN_EMAILS = [
   'juliangallegos9057@gmail.com',
   'jifadecs@gmail.com'
 ];
 
-// Normalizador de texto sin regex complejas: minusculas, sin tildes y sin puntos para que "Ley 25.877" coincida con "25877"
+// Normalizador de texto sin regex complejas: minusculas y sin tildes
 const normalizeText = (str) => {
   if (!str || typeof str !== 'string') return '';
   return str
@@ -103,63 +67,12 @@ const normalizeText = (str) => {
     .replace(/í/g, 'i')
     .replace(/ó/g, 'o')
     .replace(/ú/g, 'u')
-    .replace(/ü/g, 'u')
-    .replace(/\./g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-};
-
-// Clasifica fecha de sancion en el periodo presidencial correspondiente para unificar las bases
-const resolvePeriodFromDate = (dateStr) => {
-  if (!dateStr || typeof dateStr !== 'string') return 'Néstor Kirchner y Cristina Fernández (2003-2015)';
-  const clean = dateStr.trim();
-  const isoMatch = clean.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (isoMatch) {
-    const iso = `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
-    if (iso >= '2023-12-10') return 'Javier Milei (2023-Presente)';
-    if (iso >= '2019-12-10') return 'Alberto Fernández (2019-2023)';
-    if (iso >= '2015-12-10') return 'Mauricio Macri (2015-2019)';
-    return 'Néstor Kirchner y Cristina Fernández (2003-2015)';
-  }
-  const yearMatch = clean.match(/(20\d{2})/);
-  if (yearMatch) {
-    const yr = Number(yearMatch[1]);
-    if (yr >= 2024) return 'Javier Milei (2023-Presente)';
-    if (yr >= 2020) return 'Alberto Fernández (2019-2023)';
-    if (yr >= 2016) return 'Mauricio Macri (2015-2019)';
-  }
-  return 'Néstor Kirchner y Cristina Fernández (2003-2015)';
-};
-
-// Normalizador de enlaces de InfoLEG / Boletin Oficial para que siempre sean validos y copiables
-const sanitizeInfolegLink = (rawUrl, fallbackNormLabel = '') => {
-  if (typeof rawUrl === 'string') {
-    const cleaned = rawUrl.trim();
-    if (cleaned.startsWith('http://') || cleaned.startsWith('https://')) {
-      return cleaned;
-    }
-    if (cleaned.startsWith('//')) {
-      return 'https:' + cleaned;
-    }
-    if (cleaned.startsWith('/')) {
-      return 'https://www.argentina.gob.ar' + cleaned;
-    }
-  }
-  if (fallbackNormLabel) {
-    return `https://www.argentina.gob.ar/normativa/buscar?q=${encodeURIComponent(fallbackNormLabel)}`;
-  }
-  return 'https://www.argentina.gob.ar/normativa';
-};
-
-// Convierte URL de Google Docs a /preview para evitar bloqueos de CSP en el iframe
-const getEmbeddableGoogleUrl = (urlString) => {
-  if (!urlString || typeof urlString !== 'string') return '';
-  return urlString.replace(/\/edit(\?.*)?$/, '/preview');
+    .replace(/ü/g, 'u');
 };
 
 // Generador de hash determinista Argon/FNV-1a para integridad de IDs y cache
 const createDeterministicHash = (input) => {
-  const clean = normalizeText(String(input || ''));
+  const clean = normalizeText(input);
   let hash = 0x811c9dc5;
   for (let i = 0; i < clean.length; i++) {
     hash ^= clean.charCodeAt(i);
@@ -216,16 +129,32 @@ const extractRealUrlFromHtml = (htmlString, rawLink) => {
   return rawLink && typeof rawLink === 'string' ? rawLink.trim() : '';
 };
 
+// Normalizador de listas de correos autorizados (trim + minusculas + deduplicacion)
+const normalizeEmailList = (emails) => {
+  if (!Array.isArray(emails)) return [];
+  return Array.from(
+    new Set(
+      emails
+        .filter((e) => typeof e === 'string')
+        .map((e) => e.trim().toLowerCase())
+        .filter((e) => e.length > 0 && e.includes('@'))
+    )
+  ).slice(0, 100);
+};
+
 // Validador de seguridad para URLs de Google Docs / Drive
 const isValidGoogleUrl = (urlString) => {
   if (!urlString || typeof urlString !== 'string') return false;
+  const trimmed = urlString.trim();
+  if (trimmed.length > 500 || /\s/.test(trimmed)) return false;
   try {
     const parsed = new URL(urlString.trim());
+    const parsed = new URL(trimmed);
     return (
       parsed.protocol === 'https:' &&
       (parsed.hostname === 'docs.google.com' || parsed.hostname === 'drive.google.com')
     );
-  } catch (e) {
+  } catch {
     return false;
   }
 };
@@ -252,7 +181,7 @@ const getDirectArticleUrl = (urlString) => {
       return '';
     }
     return trimmed;
-  } catch (e) {
+  } catch {
     return '';
   }
 };
@@ -307,7 +236,7 @@ const resolveSourceFromUrl = (urlString, fallbackSource) => {
     };
     if (domainMap[host]) return domainMap[host];
     return fallbackSource || 'Medio Regional';
-  } catch (e) {
+  } catch {
     return fallbackSource || 'Medio Regional';
   }
 };
@@ -436,7 +365,7 @@ const matchesCategoryStrictly = (realTitle, realDesc, sourceName, category) => {
   return false;
 };
 
-// Repertorio Historico de Boletin Oficial e InfoLEG con URLs modernas de argentina.gob.ar/normativa
+// Repertorio Historico de Boletin Oficial e InfoLEG con URLs modernas de argentina.gob.ar/normativa (carga instantanea sin bloqueos)
 const officialGazetteNorms = [
   {
     id: 'bo-nk-1',
@@ -729,7 +658,7 @@ const getInitialCachedNews = () => {
       return parsed.items;
     }
     return fallbackNews;
-  } catch (e) {
+  } catch {
     return fallbackNews;
   }
 };
@@ -738,6 +667,8 @@ const FadecsWorkspace = () => {
   const [user, setUser] = useState(null);
   const [currentView, setCurrentView] = useState('chat-general');
   const [roomsList, setRoomsList] = useState(DEFAULT_ROOMS);
+  const [roomsList, setRoomsList] = useState([]);
+  const [roomsLoaded, setRoomsLoaded] = useState(false);
   const [editingRoomId, setEditingRoomId] = useState(null);
   const [editingRoomName, setEditingRoomName] = useState('');
 
@@ -769,29 +700,25 @@ const FadecsWorkspace = () => {
   const [loadingNews, setLoadingNews] = useState(false);
   const [selectedPeriod, setSelectedPeriod] = useState('Todos');
 
-  // Buscador del repertorio historico + bases InfoLEG unificadas bajo demanda
+  // Estados de carga bajo demanda para los 3 CSV procesados de InfoLEG
   const [selectedGazetteAxis, setSelectedGazetteAxis] = useState('Todas');
   const [gazetteSearch, setGazetteSearch] = useState('');
-  const [appliedGazetteSearch, setAppliedGazetteSearch] = useState('');
   const [infolegExtraNorms, setInfolegExtraNorms] = useState([]);
   const [infolegLoaded, setInfolegLoaded] = useState(false);
   const [loadingInfoleg, setLoadingInfoleg] = useState(false);
   const [infolegRelations, setInfolegRelations] = useState(null);
   const [loadingRelations, setLoadingRelations] = useState(false);
   const [expandedNormId, setExpandedNormId] = useState(null);
-  const [copiedLinkId, setCopiedLinkId] = useState('');
 
   const chatEndRef = useRef(null);
-  const chatScrollTimerRef = useRef(null);
   const archiveRunningRef = useRef(false);
   const rssFetchingRef = useRef(false);
-  const rssControllersRef = useRef(new Set());
-  const rssRequestIdRef = useRef(0);
+  const salasBackfillDoneRef = useRef(false);
 
   const userEmailLower = user?.email ? user.email.toLowerCase().trim() : '';
   const isAdmin = ADMIN_EMAILS.includes(userEmailLower);
 
-  // Carga bajo demanda de /data/infoleg-busqueda.json (generado por GitHub Action)
+  // Descarga /data/infoleg-busqueda.json SOLO cuando el usuario interactua con el buscador o boton
   const loadInfolegOnDemand = async () => {
     if (infolegLoaded || loadingInfoleg) return;
     setLoadingInfoleg(true);
@@ -800,67 +727,32 @@ const FadecsWorkspace = () => {
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data)) {
-          const mapped = data.map((n) => {
-            const label = `${n.tipo_norma || 'Norma'} ${n.numero_norma || ''}`.trim();
-            const fullUrl = sanitizeInfolegLink(n.texto_actualizado || n.texto_original, label);
-            const boFichaUrl = sanitizeInfolegLink(n.texto_original || n.texto_actualizado, label);
-            const resolvedPeriod = n.period && n.period.trim()
-              ? n.period
-              : resolvePeriodFromDate(n.fecha_sancion);
-            return {
-              id: `infoleg-${n.id_norma}`,
-              rawId: String(n.id_norma),
-              period: resolvedPeriod,
-              normType: label || 'Norma Nacional',
-              title: n.titulo_resumido || n.titulo_sumario || label || 'Norma Nacional',
-              date: n.fecha_sancion || 'S/F',
-              axis: n.axis && n.axis.trim() ? n.axis : 'Todas',
-              summary: n.texto_resumido || n.titulo_sumario || 'Sin resumen disponible.',
-              url: fullUrl,
-              boUrl: boFichaUrl,
-              modificaCount: Number(n.modifica_a) || 0,
-              modificadaPorCount: Number(n.modificada_por) || 0
-            };
-          });
+          const mapped = data.map((n) => ({
+            id: `infoleg-${n.id_norma}`,
+            rawId: String(n.id_norma),
+            period: n.period || 'Otros Períodos',
+            normType: `${n.tipo_norma || 'Norma'} ${n.numero_norma || ''}`.trim(),
+            title: n.titulo_resumido || n.titulo_sumario || 'Norma Nacional',
+            date: n.fecha_sancion || 'S/F',
+            axis: n.axis || 'Todas',
+            summary: n.texto_resumido || n.titulo_sumario || 'Sin resumen disponible.',
+            url: n.texto_actualizado || n.texto_original || 'https://www.argentina.gob.ar/normativa',
+            boUrl: n.texto_original || '',
+            modificaCount: Number(n.modifica_a) || 0,
+            modificadaPorCount: Number(n.modificada_por) || 0
+          }));
           setInfolegExtraNorms(mapped);
         }
       }
       setInfolegLoaded(true);
     } catch (err) {
       console.error('Error al cargar base InfoLEG bajo demanda:', err);
-      setInfolegLoaded(true);
     } finally {
       setLoadingInfoleg(false);
     }
   };
 
-  const executeGazetteSearch = async (termOverride) => {
-    const rawTerm = typeof termOverride === 'string' ? termOverride : gazetteSearch;
-    setAppliedGazetteSearch(rawTerm.trim());
-    if (!infolegLoaded) {
-      await loadInfolegOnDemand();
-    }
-  };
-
-  const handleCopyNormLink = async (itemId, urlToCopy) => {
-    const cleanUrl = sanitizeInfolegLink(urlToCopy);
-    try {
-      await navigator.clipboard.writeText(cleanUrl);
-      setCopiedLinkId(itemId);
-      setTimeout(() => setCopiedLinkId(''), 2000);
-    } catch (e) {
-      const tempInput = document.createElement('input');
-      tempInput.value = cleanUrl;
-      document.body.appendChild(tempInput);
-      tempInput.select();
-      document.execCommand('copy');
-      document.body.removeChild(tempInput);
-      setCopiedLinkId(itemId);
-      setTimeout(() => setCopiedLinkId(''), 2000);
-    }
-  };
-
-  // Carga bajo demanda de /data/infoleg-relaciones.json
+  // Descarga /data/infoleg-relaciones.json SOLO cuando el usuario pide ver las leyes vinculadas de una norma
   const toggleNormRelations = async (rawId) => {
     if (!rawId) return;
     if (expandedNormId === rawId) {
@@ -878,7 +770,7 @@ const FadecsWorkspace = () => {
         } else {
           setInfolegRelations({});
         }
-      } catch (e) {
+      } catch {
         setInfolegRelations({});
       } finally {
         setLoadingRelations(false);
@@ -887,6 +779,7 @@ const FadecsWorkspace = () => {
   };
 
   // Filtrado de visibilidad silencioso: cada usuario solo ve las salas donde su correo esta habilitado
+  // Filtrado de visibilidad: Firestore ya devuelve solo las salas autorizadas para no-admins
   const visibleRooms = isAdmin
     ? roomsList
     : roomsList.filter((rm) => {
@@ -895,6 +788,7 @@ const FadecsWorkspace = () => {
           : [];
         return list.includes(userEmailLower);
       });
+    : roomsList.filter((rm) => normalizeEmailList(rm.allowedEmails).includes(userEmailLower));
 
   const isCurrentRoomView = currentView.startsWith('sala-');
   const currentRoomObj = roomsList.find(r => r.id === currentView);
@@ -902,6 +796,7 @@ const FadecsWorkspace = () => {
     ? currentRoomObj.allowedEmails.map(e => String(e).toLowerCase().trim())
     : [];
   const effectiveAllowedEmails = Array.from(new Set([...currentRoomEmailsFromConfig, ...roomAllowedEmails]));
+  const effectiveAllowedEmails = normalizeEmailList(currentRoomObj?.allowedEmails);
   const hasRoomAccess = !isCurrentRoomView || isAdmin || effectiveAllowedEmails.includes(userEmailLower);
 
   // Redireccion silenciosa (sin cartel de bloqueo) si un usuario no autorizado intenta estar en una vista restringida
@@ -912,9 +807,11 @@ const FadecsWorkspace = () => {
       return;
     }
     if (isCurrentRoomView && !hasRoomAccess) {
+    if (isCurrentRoomView && roomsLoaded && !hasRoomAccess) {
       setCurrentView('chat-general');
     }
   }, [currentView, isCurrentRoomView, hasRoomAccess, isAdmin, user]);
+  }, [currentView, isCurrentRoomView, roomsLoaded, hasRoomAccess, isAdmin, user]);
 
   // 2. Control de Sesion
   useEffect(() => {
@@ -935,8 +832,54 @@ const FadecsWorkspace = () => {
   const logout = () => signOut(auth);
 
   // 3. Sincronizacion de Configuracion General
+  // 3. Sincronizacion de Salas desde coleccion /salas (sin exponer allowedEmails globales)
   useEffect(() => {
     if (!user) return;
+    if (!user || !userEmailLower) {
+      setRoomsList([]);
+      setRoomsLoaded(false);
+      return;
+    }
+
+    const salasQuery = isAdmin
+      ? collection(db, 'salas')
+      : query(collection(db, 'salas'), where('allowedEmails', 'array-contains', userEmailLower));
+
+    const unsubSalas = onSnapshot(
+      salasQuery,
+      (snapshot) => {
+        const loaded = snapshot.docs
+          .filter((d) => d.id !== 'chat-general')
+          .map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              name: typeof data.name === 'string' && data.name.trim() ? data.name.trim() : d.id,
+              allowedEmails: normalizeEmailList(data.allowedEmails),
+              docUrl: typeof data.docUrl === 'string' ? data.docUrl : '',
+              createdAtMs: data.createdAt?.toMillis ? data.createdAt.toMillis() : 0
+            };
+          })
+          .sort((a, b) => {
+            if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
+            return a.id.localeCompare(b.id, 'es', { numeric: true });
+          });
+
+        setRoomsList(loaded);
+        setRoomsLoaded(true);
+      },
+      (err) => {
+        console.error('Error al sincronizar salas:', err);
+        setRoomsLoaded(true);
+      }
+    );
+
+    return () => unsubSalas();
+  }, [user, userEmailLower, isAdmin]);
+
+  // 3B. Configuracion General (Solo Admin) y Backfill idempotente de roomsList -> /salas/{salaId}
+  useEffect(() => {
+    if (!user || !isAdmin) return;
     const unsub = onSnapshot(doc(db, 'config', 'general'), (docSnap) => {
       if (docSnap.exists()) {
         const data = docSnap.data();
@@ -948,17 +891,127 @@ const FadecsWorkspace = () => {
         } else if (data.roomsCount) {
           const count = Math.min(Math.max(1, Number(data.roomsCount) || 3), 30);
           const generated = Array.from({ length: count }).map((_, idx) => ({
+        setLastArchiveSyncMs(Number(data.lastArchiveSyncMs) || 0);
+      }
+    });
+    return () => unsub();
+  }, [user, isAdmin]);
+
+  useEffect(() => {
+    if (!user || !isAdmin) {
+      salasBackfillDoneRef.current = false;
+      return;
+    }
+    if (salasBackfillDoneRef.current) return;
+    salasBackfillDoneRef.current = true;
+
+    const runSalasBackfill = async () => {
+      try {
+        const [configSnap, salasSnap] = await Promise.all([
+          getDoc(doc(db, 'config', 'general')),
+          getDocs(collection(db, 'salas'))
+        ]);
+
+        const existingMap = new Map();
+        salasSnap.docs.forEach((d) => {
+          if (d.id !== 'chat-general') {
+            existingMap.set(d.id, d.data());
+          }
+        });
+
+        const configData = configSnap.exists() ? configSnap.data() : null;
+        let legacyRooms = [];
+        let hasLegacyConfigRooms = false;
+
+        if (configData && Array.isArray(configData.roomsList) && configData.roomsList.length > 0) {
+          legacyRooms = configData.roomsList;
+          hasLegacyConfigRooms = true;
+        } else if (configData && configData.roomsCount) {
+          const count = Math.min(Math.max(1, Number(configData.roomsCount) || 3), 30);
+          legacyRooms = Array.from({ length: count }).map((_, idx) => ({
             id: `sala-${idx + 1}`,
             name: `Monografía ${idx + 1}`,
             allowedEmails: []
           }));
           setRoomsList(generated);
+          hasLegacyConfigRooms = true;
+        } else if (existingMap.size === 0) {
+          legacyRooms = DEFAULT_ROOMS;
         }
         setLastArchiveSyncMs(Number(data.lastArchiveSyncMs) || 0);
+
+        const writes = [];
+        const handledIds = new Set();
+
+        for (const rm of legacyRooms) {
+          const salaId = typeof rm?.id === 'string' ? rm.id.trim() : '';
+          if (!salaId || salaId === 'chat-general') continue;
+          handledIds.add(salaId);
+
+          const existing = existingMap.get(salaId);
+          const mergedEmails = normalizeEmailList([
+            ...(Array.isArray(existing?.allowedEmails) ? existing.allowedEmails : []),
+            ...(Array.isArray(rm.allowedEmails) ? rm.allowedEmails : [])
+          ]);
+          const roomName = (
+            (typeof existing?.name === 'string' && existing.name.trim()) ||
+            (typeof rm.name === 'string' && rm.name.trim()) ||
+            salaId
+          ).slice(0, 100);
+
+          const payload = {
+            name: roomName,
+            allowedEmails: mergedEmails
+          };
+          if (!existing) {
+            payload.docUrl = '';
+            payload.createdAt = serverTimestamp();
+          }
+
+          writes.push(setDoc(doc(db, 'salas', salaId), payload, { merge: true }));
+        }
+
+        // Normalizar cualquier sala ya existente en /salas cuyos correos no esten en minusculas/trim
+        for (const [salaId, data] of existingMap.entries()) {
+          if (handledIds.has(salaId)) continue;
+          const rawEmails = Array.isArray(data.allowedEmails) ? data.allowedEmails : [];
+          const normalized = normalizeEmailList(rawEmails);
+          const needsEmailFix =
+            !Array.isArray(data.allowedEmails) ||
+            rawEmails.length !== normalized.length ||
+            rawEmails.some((e, idx) => e !== normalized[idx]);
+          const needsNameFix = !(typeof data.name === 'string' && data.name.trim());
+
+          if (needsEmailFix || needsNameFix) {
+            const patch = {};
+            if (needsEmailFix) patch.allowedEmails = normalized;
+            if (needsNameFix) patch.name = salaId;
+            writes.push(setDoc(doc(db, 'salas', salaId), patch, { merge: true }));
+          }
+        }
+
+        if (writes.length > 0) {
+          await Promise.all(writes);
+        }
+
+        // Limpiar roomsList/roomsCount heredados de config/general una vez migrados a /salas
+        if (configSnap.exists() && (hasLegacyConfigRooms || 'roomsList' in configData || 'roomsCount' in configData)) {
+          await updateDoc(doc(db, 'config', 'general'), {
+            roomsList: deleteField(),
+            roomsCount: deleteField()
+          });
+        }
+      } catch (err) {
+        console.error('Error al migrar salas hacia /salas:', err);
+        salasBackfillDoneRef.current = false;
       }
     });
     return () => unsub();
   }, [user]);
+    };
+
+    runSalasBackfill();
+  }, [user, isAdmin]);
 
   // Escucha del ultimo registro 24h (solo para cuentas autorizadas)
   useEffect(() => {
@@ -974,23 +1027,34 @@ const FadecsWorkspace = () => {
   }, [user, isAdmin, currentView]);
 
   // Crear nueva sala de monografia
+  // Crear nueva sala de monografia directamente en /salas/{salaId}
   const handleAddRoom = async () => {
     if (!isAdmin || roomsList.length >= 30) return;
     const nextNum = roomsList.length + 1;
     const uniqueId = `sala-${Date.now()}`;
     const updated = [...roomsList, { id: uniqueId, name: `Monografía ${nextNum}`, allowedEmails: [] }];
     setRoomsList(updated);
+    const roomName = `Monografía ${nextNum}`;
     try {
       await setDoc(doc(db, 'config', 'general'), { roomsList: updated }, { merge: true });
+      await setDoc(doc(db, 'salas', uniqueId), {
+        name: roomName,
+        allowedEmails: [],
+        docUrl: '',
+        createdAt: serverTimestamp()
+      });
     } catch (err) {
       console.error('Error al agregar sala:', err);
     }
   };
 
   // Editar nombre de una monografia especifica
+  // Editar nombre de una monografia especifica en /salas/{roomId}
   const handleSaveRoomName = async (roomId) => {
     if (!isAdmin) return;
     const trimmed = editingRoomName.trim();
+    if (!isAdmin || !roomId || roomId === 'chat-general') return;
+    const trimmed = editingRoomName.trim().slice(0, 100);
     if (!trimmed) return;
     const updated = roomsList.map(r => r.id === roomId ? { ...r, name: trimmed } : r);
     setRoomsList(updated);
@@ -998,14 +1062,17 @@ const FadecsWorkspace = () => {
     setEditingRoomName('');
     try {
       await setDoc(doc(db, 'config', 'general'), { roomsList: updated }, { merge: true });
+      await setDoc(doc(db, 'salas', roomId), { name: trimmed }, { merge: true });
     } catch (err) {
       console.error('Error al renombrar sala:', err);
     }
   };
 
   // Eliminar especificamente la monografia elegida
+  // Eliminar especificamente la monografia elegida en /salas/{roomId}
   const handleDeleteSpecificRoom = async (roomObj) => {
     if (!isAdmin) return;
+    if (!isAdmin || !roomObj?.id || roomObj.id === 'chat-general') return;
     if (!window.confirm(`¿Seguro que deseas eliminar "${roomObj.name}" de la lista de grupos?`)) return;
     const updated = roomsList.filter(r => r.id !== roomObj.id);
     setRoomsList(updated);
@@ -1014,18 +1081,21 @@ const FadecsWorkspace = () => {
     }
     try {
       await setDoc(doc(db, 'config', 'general'), { roomsList: updated }, { merge: true });
+      await deleteDoc(doc(db, 'salas', roomObj.id));
     } catch (err) {
       console.error('Error al eliminar sala:', err);
     }
   };
 
   // Agregar correo autorizado a una sala de monografia
+  // Agregar correo autorizado (normalizado con trim + minusculas) en /salas/{currentView}
   const handleAddAllowedEmail = async (e) => {
     e.preventDefault();
     if (!isAdmin || !isCurrentRoomView) return;
     const cleanEmail = newAllowedEmailInput.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) return;
     if (effectiveAllowedEmails.includes(cleanEmail)) {
+    if (effectiveAllowedEmails.includes(cleanEmail) || effectiveAllowedEmails.length >= 100) {
       setNewAllowedEmailInput('');
       return;
     }
@@ -1035,24 +1105,37 @@ const FadecsWorkspace = () => {
       r.id === currentView ? { ...r, allowedEmails: updatedEmails } : r
     );
     setRoomsList(updatedRoomsList);
+    const updatedEmails = normalizeEmailList([...effectiveAllowedEmails, cleanEmail]);
     setNewAllowedEmailInput('');
     try {
       await Promise.all([
         setDoc(doc(db, 'salas', currentView), { allowedEmails: updatedEmails }, { merge: true }),
         setDoc(doc(db, 'config', 'general'), { roomsList: updatedRoomsList }, { merge: true })
       ]);
+      await setDoc(
+        doc(db, 'salas', currentView),
+        {
+          name: currentRoomObj?.name || currentView,
+          allowedEmails: updatedEmails
+        },
+        { merge: true }
+      );
     } catch (err) {
       console.error('Error al autorizar correo en la sala:', err);
     }
   };
 
   // Quitar correo autorizado de una sala
+  // Quitar correo autorizado de /salas/{currentView}
   const handleRemoveAllowedEmail = async (emailToRemove) => {
     if (!isAdmin || !isCurrentRoomView) return;
     const updatedEmails = effectiveAllowedEmails.filter(em => em !== emailToRemove);
     setRoomAllowedEmails(updatedEmails);
     const updatedRoomsList = roomsList.map(r =>
       r.id === currentView ? { ...r, allowedEmails: updatedEmails } : r
+    const normalizedTarget = String(emailToRemove || '').trim().toLowerCase();
+    const updatedEmails = normalizeEmailList(
+      effectiveAllowedEmails.filter((em) => em !== normalizedTarget)
     );
     setRoomsList(updatedRoomsList);
     try {
@@ -1060,6 +1143,7 @@ const FadecsWorkspace = () => {
         setDoc(doc(db, 'salas', currentView), { allowedEmails: updatedEmails }, { merge: true }),
         setDoc(doc(db, 'config', 'general'), { roomsList: updatedRoomsList }, { merge: true })
       ]);
+      await setDoc(doc(db, 'salas', currentView), { allowedEmails: updatedEmails }, { merge: true });
     } catch (err) {
       console.error('Error al quitar correo de la sala:', err);
     }
@@ -1115,7 +1199,7 @@ const FadecsWorkspace = () => {
       await setDoc(doc(db, 'config', 'general'), { lastArchiveSyncMs: nowMs }, { merge: true });
       try {
         localStorage.setItem(ARCHIVE_CHECK_STORAGE_KEY, String(nowMs));
-      } catch (e) {
+      } catch {
         // Ignorar si localStorage esta restringido
       }
 
@@ -1134,11 +1218,12 @@ const FadecsWorkspace = () => {
   // Verificador sin bucles para el auto-archivado cada 24 horas (solo se ejecuta en cuentas autorizadas)
   useEffect(() => {
     if (!user || !isAdmin || archiveRunningRef.current) return;
+    if (!user || !isAdmin || !roomsLoaded || archiveRunningRef.current) return;
     const now = Date.now();
     let localLastCheck = 0;
     try {
       localLastCheck = Number(localStorage.getItem(ARCHIVE_CHECK_STORAGE_KEY)) || 0;
-    } catch (e) {
+    } catch {
       localLastCheck = 0;
     }
     const effectiveLastSync = Math.max(lastArchiveSyncMs, localLastCheck);
@@ -1146,6 +1231,7 @@ const FadecsWorkspace = () => {
       runDebateArchiveSync(false);
     }
   }, [user, isAdmin]);
+  }, [user, isAdmin, roomsLoaded]);
 
   // Copiar directamente al portapapeles del celular para pegar en la app de Google Docs con 1 toque
   const handleCopyArchiveToClipboard = async (type) => {
@@ -1162,7 +1248,7 @@ const FadecsWorkspace = () => {
           ? '📋 ¡Texto del Chat General copiado! Abrí el Google Doc de abajo y pegalo directo.'
           : '📋 ¡Texto unificado de todas las Salas copiado! Abrí el Google Doc de Salas y pegalo directo.'
       );
-    } catch (e) {
+    } catch {
       setArchiveStatusMsg('⚠️ Seleccioná el texto del cuadro inferior para copiarlo manualmente.');
     }
   };
@@ -1196,7 +1282,7 @@ const FadecsWorkspace = () => {
             const dateTxt = m.createdAt?.toDate ? m.createdAt.toDate().toLocaleString('es-AR') : 'Reciente';
             return `[${dateTxt}] ${m.sender} (${m.email}): ${m.text}`;
           });
-          return `============================================================\nSALA: ${rm.name.toUpperCase()}\n============================================================\n` + (rmLines.join('\n') || 'Sin intervenciones registradas en esta sala.');
+          return `============================================================\nSALA: ${rm.name.toUpperCase()}\n============================================================\n` + (rmLines.join('\n') || 'Sin mensajes en esta sala.');
         });
         const roomsBlocks = await Promise.all(roomPromises);
         const content = `=== JIFADECS 2027 - CHAT DE SALAS DE DEBATE (UNIFICADO POR SALA) ===\nFecha de corte: ${nowStr}\n\n` + roomsBlocks.join('\n\n\n');
@@ -1213,49 +1299,7 @@ const FadecsWorkspace = () => {
     }
   };
 
-  // Auxiliar RSS con anti-cache y respaldo XML por si rss2json devuelve cache vieja o error
-  const fetchRssItems = async (feedUrl, signal) => {
-    const freshFeedUrl = `${feedUrl}&_t=${Date.now()}`;
-    const endpoints = [
-      `https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(freshFeedUrl)}`,
-      `https://api.allorigins.win/raw?url=${encodeURIComponent(freshFeedUrl)}`
-    ];
-
-    for (const endpoint of endpoints) {
-      try {
-        const res = await fetch(endpoint, { signal, cache: 'no-store' });
-        if (!res.ok) continue;
-
-        if (endpoint.includes('rss2json')) {
-          const data = await res.json();
-          if (data && Array.isArray(data.items) && data.items.length > 0) {
-            return data.items;
-          }
-        } else {
-          const xmlText = await res.text();
-          if (xmlText && xmlText.includes('<item>')) {
-            const parser = new DOMParser();
-            const xmlDoc = parser.parseFromString(xmlText, 'text/xml');
-            const nodes = Array.from(xmlDoc.querySelectorAll('item'));
-            if (nodes.length > 0) {
-              return nodes.map((node) => ({
-                title: node.querySelector('title')?.textContent || '',
-                link: node.querySelector('link')?.textContent || '',
-                description: node.querySelector('description')?.textContent || '',
-                pubDate: node.querySelector('pubDate')?.textContent || '',
-                author: node.querySelector('source')?.textContent || ''
-              }));
-            }
-          }
-        }
-      } catch (e) {
-        // Si un proxy falla, intenta con el siguiente
-      }
-    }
-    return [];
-  };
-
-  // 5. Busqueda de noticias con filtro regional estricto y refresco real al tocar Actualizar titulares
+  // 5. Busqueda de noticias con cache persistente en localStorage, control de concurrencia y timeout de 8s
   const fetchLiveNews = async (forceRefresh = false) => {
     if (rssFetchingRef.current) return;
 
@@ -1276,27 +1320,30 @@ const FadecsWorkspace = () => {
             return;
           }
         }
-      } catch (e) {
+      } catch {
         // Si falla la lectura de localStorage, continuar con fetch normal
       }
     }
 
     rssFetchingRef.current = true;
-    const requestId = ++rssRequestIdRef.current;
     setLoadingNews(true);
 
     try {
       const promises = thematicFeeds.map(async (feed) => {
         const controller = new AbortController();
-        rssControllersRef.current.add(controller);
         const timeoutId = setTimeout(() => controller.abort(), 8000);
 
         try {
-          const items = await fetchRssItems(feed.rss, controller.signal);
-          if (!Array.isArray(items) || items.length === 0) return [];
+          const apiUrl = `https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(feed.rss)}`;
+          const res = await fetch(apiUrl, { signal: controller.signal });
+          clearTimeout(timeoutId);
+
+          if (!res.ok) return [];
+          const data = await res.json();
+          if (!data.items || !Array.isArray(data.items)) return [];
 
           const parsedArticles = [];
-          for (const item of items) {
+          for (const item of data.items) {
             const candidateUrl = extractRealUrlFromHtml(item.description, item.link);
             const directLink = getDirectArticleUrl(candidateUrl);
             if (!directLink) continue;
@@ -1333,16 +1380,13 @@ const FadecsWorkspace = () => {
             if (parsedArticles.length >= 3) break;
           }
           return parsedArticles;
-        } catch (e) {
-          return [];
-        } finally {
+        } catch {
           clearTimeout(timeoutId);
-          rssControllersRef.current.delete(controller);
+          return [];
         }
       });
 
       const results = await Promise.all(promises);
-      if (requestId !== rssRequestIdRef.current) return;
       const combinedLive = results.flat();
 
       const seenHashes = new Set();
@@ -1362,34 +1406,25 @@ const FadecsWorkspace = () => {
           timestamp: Date.now(),
           items: mergedList
         }));
-      } catch (e) {
+      } catch {
         // Ignorar si el almacenamiento local esta lleno
       }
     } catch (err) {
-      if (requestId === rssRequestIdRef.current) {
-        console.error('Error al actualizar feeds tematicos, manteniendo cache/base:', err);
-      }
+      console.error('Error al actualizar feeds tematicos, manteniendo cache/base:', err);
     } finally {
-      if (requestId === rssRequestIdRef.current) {
-        rssFetchingRef.current = false;
-        setLoadingNews(false);
-      }
+      rssFetchingRef.current = false;
+      setLoadingNews(false);
     }
   };
 
   useEffect(() => {
-    if (currentView !== 'noticias') return undefined;
-    fetchLiveNews(false);
-    return () => {
-      rssRequestIdRef.current += 1;
-      rssControllersRef.current.forEach((controller) => controller.abort());
-      rssControllersRef.current.clear();
-      rssFetchingRef.current = false;
-      setLoadingNews(false);
-    };
+    if (currentView === 'noticias') {
+      fetchLiveNews(false);
+    }
   }, [currentView]);
 
   // 6. Sincronizacion de metadatos de la Sala (solo si el usuario tiene acceso a esa sala)
+  // 6. Sincronizacion del documento activo desde el objeto en tiempo real de la sala
   useEffect(() => {
     if (!user || !currentView.startsWith('sala-') || !hasRoomAccess) {
       setRoomAllowedEmails([]);
@@ -1397,6 +1432,9 @@ const FadecsWorkspace = () => {
       return;
     }
     setDocError('');
+    const storedUrl = currentRoomObj?.docUrl || '';
+    setActiveDocUrl(isValidGoogleUrl(storedUrl) ? storedUrl : '');
+  }, [currentView, user, hasRoomAccess, currentRoomObj?.docUrl]);
 
     const unsubDoc = onSnapshot(doc(db, 'salas', currentView), (docSnap) => {
       if (docSnap.exists()) {
@@ -1433,28 +1471,23 @@ const FadecsWorkspace = () => {
 
     const unsubChat = onSnapshot(q, (snapshot) => {
       setMessages(snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() })));
-      clearTimeout(chatScrollTimerRef.current);
-      chatScrollTimerRef.current = setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 100);
+      setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 100);
     });
 
-    return () => {
-      unsubChat();
-      clearTimeout(chatScrollTimerRef.current);
-    };
+    return () => unsubChat();
   }, [currentView, user, hasRoomAccess]);
 
   useEffect(() => {
-    let scrollTimer;
     if (roomTab === 'chat') {
-      scrollTimer = setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 100);
+      setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 100);
     }
-    return () => clearTimeout(scrollTimer);
   }, [roomTab]);
 
   // 8. Enviar, Editar y Borrar Mensajes
   const sendMessage = async (e) => {
     e.preventDefault();
     if (!hasRoomAccess) return;
+    if (!hasRoomAccess || !user || !userEmailLower) return;
     const trimmed = newMessage.trim();
     if (!trimmed || trimmed.length > MAX_MSG_LENGTH || isSending) return;
 
@@ -1465,7 +1498,8 @@ const FadecsWorkspace = () => {
         text: trimmed,
         sender: user.displayName || 'Participante',
         email: user.email,
-        contentHash: createDeterministicHash(`${user.email}-${trimmed}`),
+        email: userEmailLower,
+        uid: user.uid,
         createdAt: serverTimestamp()
       });
     } catch (err) {
@@ -1497,7 +1531,6 @@ const FadecsWorkspace = () => {
     try {
       await updateDoc(doc(db, 'salas', currentView, 'mensajes', msgId), {
         text: trimmed,
-        contentHash: createDeterministicHash(trimmed),
         edited: true
       });
       setEditingMsgId(null);
@@ -1510,10 +1543,12 @@ const FadecsWorkspace = () => {
   const handleDocSubmit = async (e) => {
     e.preventDefault();
     if (!hasRoomAccess) return;
+    if (!hasRoomAccess || !isCurrentRoomView) return;
     const trimmedUrl = docInput.trim();
 
     if (!isValidGoogleUrl(trimmedUrl)) {
       setDocError('Por seguridad, solo se permiten enlaces oficiales de Google Docs o Google Drive.');
+      setDocError('Por seguridad, solo se permiten enlaces oficiales de Google Docs o Google Drive (máx. 500 caracteres).');
       return;
     }
 
@@ -1522,9 +1557,11 @@ const FadecsWorkspace = () => {
     setDocInput('');
     try {
       await setDoc(doc(db, 'salas', currentView), { docUrl: trimmedUrl }, { merge: true });
+      await updateDoc(doc(db, 'salas', currentView), { docUrl: trimmedUrl });
     } catch (err) {
       console.error('Error al guardar enlace del documento:', err);
       setDocError('No se pudo guardar el enlace. Verifica tu conexión.');
+      setDocError('No se pudo guardar el enlace. Verifica tu conexión o permisos.');
     }
   };
 
@@ -1545,10 +1582,7 @@ const FadecsWorkspace = () => {
     'Perspectiva de Género',
     'UNCo (Fiske Menuco / Neuquén)'
   ];
-  const filteredNews = useMemo(
-    () => selectedCategory === 'Todas' ? newsList : newsList.filter(n => n.tag === selectedCategory),
-    [newsList, selectedCategory]
-  );
+  const filteredNews = selectedCategory === 'Todas' ? newsList : newsList.filter(n => n.tag === selectedCategory);
 
   const periods = [
     'Todos',
@@ -1558,31 +1592,19 @@ const FadecsWorkspace = () => {
     'Javier Milei (2023-Presente)'
   ];
 
-  // Unificacion de las normas historicas + actualizacion InfoLEG en una sola lista
-  const combinedGazetteNorms = useMemo(() => {
-    const seen = new Set();
-    const merged = [];
-    for (const item of [...officialGazetteNorms, ...infolegExtraNorms]) {
-      const key = createDeterministicHash(`${item.normType}-${item.title}`);
-      if (!seen.has(key)) {
-        seen.add(key);
-        merged.push(item);
-      }
-    }
-    return merged;
-  }, [infolegExtraNorms]);
+  const combinedGazetteNorms = infolegLoaded
+    ? [...officialGazetteNorms, ...infolegExtraNorms]
+    : officialGazetteNorms;
 
-  const filteredNorms = useMemo(() => {
-    const q = normalizeText(appliedGazetteSearch || gazetteSearch);
-    return combinedGazetteNorms.filter((item) => {
-      const matchPeriod = selectedPeriod === 'Todos' || item.period === selectedPeriod;
-      const matchAxis = selectedGazetteAxis === 'Todas' || item.axis === selectedGazetteAxis;
-      const matchSearch = !q || normalizeText(
-        `${item.normType} ${item.title} ${item.summary} ${item.axis} ${item.period} ${item.rawId || ''}`
-      ).includes(q);
-      return matchPeriod && matchAxis && matchSearch;
-    }).slice(0, 40);
-  }, [combinedGazetteNorms, selectedPeriod, selectedGazetteAxis, appliedGazetteSearch, gazetteSearch]);
+  const filteredNorms = combinedGazetteNorms.filter((item) => {
+    const matchPeriod = selectedPeriod === 'Todos' || item.period === selectedPeriod;
+    const matchAxis = selectedGazetteAxis === 'Todas' || item.axis === selectedGazetteAxis;
+    const q = normalizeText(gazetteSearch.trim());
+    const matchSearch =
+      !q ||
+      normalizeText(`${item.normType} ${item.title} ${item.summary} ${item.axis}`).includes(q);
+    return matchPeriod && matchAxis && matchSearch;
+  }).slice(0, 40);
 
   // PANTALLA DE LOGIN
   if (!user) {
@@ -1632,13 +1654,6 @@ const FadecsWorkspace = () => {
             <button onClick={() => selectView('chat-general')} className={`w-full text-left px-3 py-2.5 rounded-md transition-colors text-sm font-medium ${currentView === 'chat-general' ? 'bg-orange-500 text-white shadow' : 'hover:bg-orange-200 text-orange-800'}`}>💬 Chat General</button>
             <button onClick={() => selectView('noticias')} className={`w-full text-left px-3 py-2.5 rounded-md transition-colors mt-1 text-sm font-medium ${currentView === 'noticias' ? 'bg-orange-500 text-white shadow' : 'hover:bg-orange-200 text-orange-800'}`}>📰 Ejes y Noticias</button>
             <button onClick={() => selectView('boletin-oficial')} className={`w-full text-left px-3 py-2.5 rounded-md transition-colors mt-1 text-sm font-medium ${currentView === 'boletin-oficial' ? 'bg-orange-500 text-white shadow' : 'hover:bg-orange-200 text-orange-800'}`}>📜 Boletín Oficial / DNU</button>
-            <p className="mt-1 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] leading-snug text-amber-900">
-              <strong>Importante:</strong> Solo se describen los títulos de las Leyes, DNU y marcos normativos en su contexto histórico-político, utilizar como apoyo para la búsqueda y fundamentación de sus ponencias, gracias.
-            </p>
-            <button onClick={() => selectView('norpatagonia')} className={`w-full text-left px-3 py-2.5 rounded-md transition-colors mt-2 text-sm font-medium ${currentView === 'norpatagonia' ? 'bg-orange-500 text-white shadow' : 'hover:bg-orange-200 text-orange-800'}`}>🧭 Norpatagonia</button>
-            <button onClick={() => selectView('requisitos-ponencias')} className={`w-full text-left px-3 py-2.5 rounded-md transition-colors mt-1 text-sm font-medium ${currentView === 'requisitos-ponencias' ? 'bg-orange-500 text-white shadow' : 'hover:bg-orange-200 text-orange-800'}`}>
-              📝 Requisitos y preparación previa de ponencias
-            </button>
             {isAdmin && (
               <button onClick={() => selectView('registro-debates')} className={`w-full text-left px-3 py-2.5 rounded-md transition-colors mt-1 text-sm font-medium ${currentView === 'registro-debates' ? 'bg-orange-500 text-white shadow' : 'hover:bg-orange-200 text-orange-800'}`}>🗂️ Registro Debates (24h)</button>
             )}
@@ -1782,85 +1797,9 @@ const FadecsWorkspace = () => {
           </div>
         )}
 
-        {/* VISTA: FUENTES NORMATIVAS DE RÍO NEGRO Y NEUQUÉN */}
-        {currentView === 'norpatagonia' && (
-          <div className="flex-1 overflow-y-auto p-4 md:p-8 bg-orange-50/50">
-            <div className="mb-6">
-              <h2 className="text-2xl md:text-3xl font-bold text-orange-800">Norpatagonia</h2>
-              <p className="mt-1 text-xs md:text-sm text-orange-700">
-                Fuentes oficiales de legislación, digesto jurídico y boletines de Río Negro y Neuquén.
-              </p>
-            </div>
-            <div className="mb-5 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs md:text-sm leading-relaxed text-amber-950">
-              <strong>Los links caídos no corresponden a problemas de esta pagina; sino, al no cumplimiento dispuesto en la <a href={ACCESS_TO_INFO_URL} target="_blank" rel="noopener noreferrer" className="underline">Ley 27.275 sobre el Acceso a la Información Publica</a>.</strong>
-            </div>
-            <div className="flex flex-wrap gap-3 mb-5">
-              <a
-                href={SOURCES_DRIVE_FOLDER_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex rounded-lg bg-orange-600 px-4 py-2.5 text-sm font-bold text-white shadow hover:bg-orange-700"
-              >
-                📁 Abrir carpeta de documentación compartida ↗
-              </a>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {norpatagoniaPortals.map((portal) => (
-                <section key={portal.province} className="rounded-xl border border-orange-200 bg-white p-5 shadow-sm">
-                  <h3 className="mb-3 text-lg font-bold text-orange-900">{portal.province}</h3>
-                  <ul className="space-y-2">
-                    {portal.links.map((link) => (
-                      <li key={link.url}>
-                        <a
-                          href={link.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="flex items-center justify-between rounded-lg bg-orange-50 px-3 py-2.5 text-sm font-semibold text-orange-800 hover:bg-orange-100"
-                        >
-                          <span>{link.label}</span>
-                          <span aria-hidden="true">↗</span>
-                        </a>
-                      </li>
-                    ))}
-                  </ul>
-                </section>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* VISTA: REQUISITOS Y PREPARACION PREVIA DE PONENCIAS */}
-        {currentView === 'requisitos-ponencias' && (
-          <div className="flex-1 overflow-y-auto p-4 md:p-8 bg-orange-50/50">
-            <article className="mx-auto max-w-4xl rounded-xl border border-orange-200 bg-white p-5 md:p-8 shadow-sm">
-              <h2 className="mb-5 text-2xl md:text-3xl font-bold text-orange-800">
-                Requisitos y preparación previa de ponencias
-              </h2>
-              <div className="space-y-4 text-sm md:text-base leading-relaxed text-orange-950">
-                <p>
-                  Durante las cuatro semanas previas a la fecha fijada para el evento, se conformarán grupos interdisciplinarios de trabajo, integrados cada uno de ellos por estudiantes de al menos tres carreras distintas; docentes y graduados de las FADECS. El Grupo de trabajo deberá contar con un número mínimo de tres integrantes y un número máximo de diez, siendo los estudiantes mayoría en la conformación del grupo es decir, la mitad más uno. Cada uno de los estudiantes deberá acreditar cinco (5) materias regularizadas de su respectiva carrera.
-                </p>
-                <p>
-                  En la segunda semana el grupo de trabajo deberá informar a la organización el eje temático seleccionado, el nombre, enviar la copia del rendimiento académico de sus estudiantes y las ideas básicas que se desarrollaran en la exposición oral.
-                </p>
-                <p>
-                  En la tercer semana de esta etapa cada grupo deberá remitir la ponencia a la organización siendo esta la fecha límite de entrega:{' '}
-                  <a href="mailto:jifadecs@gmail.com" className="font-bold text-orange-700 underline hover:text-orange-900">
-                    jifadecs@gmail.com
-                  </a>{' '}
-                  (Habilitar/ Compartir el documento de la ponencia con el mail anterior). Los requisitos de la ponencia serán los siguientes: máximo de extensión de 7 hojas; normas APA 7ma.
-                </p>
-              </div>
-            </article>
-          </div>
-        )}
-
-        {/* VISTA 2: BOLETIN OFICIAL Y LEGISLACION HISTORICA CON ENLACES A FUENTES EXTERNAS */}
+        {/* VISTA 2: BOLETIN OFICIAL Y LEGISLACION HISTORICA (INFOLEG MODERNO + BASE CSV BAJO DEMANDA) */}
         {currentView === 'boletin-oficial' && (
           <div className="flex-1 overflow-y-auto p-4 md:p-8 bg-orange-50/50">
-            <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs md:text-sm leading-relaxed text-amber-950">
-              <strong>Los links caídos no corresponden a problemas de esta pagina; sino, al no cumplimiento dispuesto en la <a href={ACCESS_TO_INFO_URL} target="_blank" rel="noopener noreferrer" className="underline">Ley 27.275 sobre el Acceso a la Información Publica</a>.</strong>
-            </div>
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-4">
               <div>
                 <h2 className="text-2xl md:text-3xl font-bold text-orange-800">Boletín Oficial y Legislación (InfoLEG)</h2>
@@ -1869,38 +1808,15 @@ const FadecsWorkspace = () => {
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
-                <a
-                  href={INFOLEG_DATASET_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="px-3 py-2 bg-white border border-orange-300 text-orange-900 rounded-lg font-bold text-xs md:text-sm hover:bg-orange-100 shadow-sm"
-                >
-                  Base legislativa InfoLEG ↗
-                </a>
-                <a
-                  href={SAIJ_DATASET_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="px-3 py-2 bg-white border border-orange-300 text-orange-900 rounded-lg font-bold text-xs md:text-sm hover:bg-orange-100 shadow-sm"
-                >
-                  Base normativa provincial SAIJ ↗
-                </a>
-                <a
-                  href={INFOLEG_METADATA_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="px-3 py-2 bg-white border border-orange-300 text-orange-900 rounded-lg font-bold text-xs md:text-sm hover:bg-orange-100 shadow-sm"
-                >
-                  📄 Metadatos InfoLEG ↗
-                </a>
-                <a
-                  href={SOURCES_DRIVE_FOLDER_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="px-3 py-2 bg-white border border-orange-300 text-orange-900 rounded-lg font-bold text-xs md:text-sm hover:bg-orange-100 shadow-sm"
-                >
-                  📁 Documentación en Drive ↗
-                </a>
+                {!infolegLoaded && (
+                  <button
+                    onClick={loadInfolegOnDemand}
+                    disabled={loadingInfoleg}
+                    className="px-3 py-2 bg-orange-600 text-white rounded-lg font-bold text-xs md:text-sm hover:bg-orange-700 shadow transition-colors disabled:opacity-50"
+                  >
+                    {loadingInfoleg ? '🔄 Cargando base CSV...' : '📥 Cargar Base Completa InfoLEG'}
+                  </button>
+                )}
                 <a
                   href="https://www.boletinoficial.gob.ar/seccion/primera"
                   target="_blank"
@@ -1920,48 +1836,27 @@ const FadecsWorkspace = () => {
               </div>
             </div>
 
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                executeGazetteSearch();
-              }}
-              className="flex gap-2 mb-4"
-            >
+            {/* BUSCADOR BAJO DEMANDA: SOLO DESCARGA LOS ARCHIVOS AL INTERACTUAR */}
+            <div className="mb-4">
               <input
                 type="search"
                 value={gazetteSearch}
                 onFocus={loadInfolegOnDemand}
                 onChange={(e) => {
-                  const val = e.target.value;
-                  setGazetteSearch(val);
-                  executeGazetteSearch(val);
+                  setGazetteSearch(e.target.value);
+                  if (!infolegLoaded) loadInfolegOnDemand();
                 }}
-                placeholder="Buscar en el repertorio histórico de esta página..."
-                className="flex-1 px-4 py-2.5 bg-white border border-orange-300 rounded-lg text-xs md:text-sm text-orange-900 focus:ring-2 focus:ring-orange-400 outline-none shadow-sm"
+                placeholder="Buscar por número de Ley/DNU o palabra clave (carga la base actualizada al escribir)..."
+                className="w-full px-4 py-2.5 bg-white border border-orange-300 rounded-lg text-xs md:text-sm text-orange-900 focus:ring-2 focus:ring-orange-400 outline-none shadow-sm"
               />
-              <button
-                type="submit"
-                disabled={loadingInfoleg}
-                className="px-4 py-2.5 bg-orange-600 text-white rounded-lg font-bold text-xs md:text-sm hover:bg-orange-700 shadow-sm shrink-0"
-              >
-                {loadingInfoleg ? '...' : 'Buscar'}
-              </button>
-            </form>
-
-            <p className="mb-4 text-xs text-orange-700">
-              <strong>Importante:</strong> Solo se describen los títulos de las Leyes, DNU y marcos normativos en su contexto histórico-político, utilizar como apoyo para la búsqueda y fundamentación de sus ponencias, gracias.
-            </p>
+            </div>
 
             {/* FILTRO POR TITULOS / EJES METODOLOGICOS DE LAS JORNADAS */}
             <div className="flex flex-wrap gap-2 mb-3">
               {categories.map(cat => (
                 <button
                   key={cat}
-                  type="button"
-                  onClick={() => {
-                    setSelectedGazetteAxis(cat);
-                    if (!infolegLoaded) loadInfolegOnDemand();
-                  }}
+                  onClick={() => setSelectedGazetteAxis(cat)}
                   className={`px-3 py-1.5 rounded-full text-xs font-bold transition-colors ${selectedGazetteAxis === cat ? 'bg-orange-600 text-white shadow-sm' : 'bg-orange-100 text-orange-800 hover:bg-orange-200'}`}
                 >
                   {cat}
@@ -1974,11 +1869,7 @@ const FadecsWorkspace = () => {
               {periods.map(per => (
                 <button
                   key={per}
-                  type="button"
-                  onClick={() => {
-                    setSelectedPeriod(per);
-                    if (!infolegLoaded) loadInfolegOnDemand();
-                  }}
+                  onClick={() => setSelectedPeriod(per)}
                   className={`px-3 py-1 rounded-full text-[11px] font-semibold transition-colors ${selectedPeriod === per ? 'bg-orange-800 text-white shadow-sm' : 'bg-orange-200/70 text-orange-900 hover:bg-orange-200'}`}
                 >
                   {per}
@@ -1990,8 +1881,6 @@ const FadecsWorkspace = () => {
               {filteredNorms.map(item => {
                 const rel = item.rawId && infolegRelations ? infolegRelations[item.rawId] : null;
                 const isExpanded = item.rawId && expandedNormId === item.rawId;
-                const safeFullUrl = sanitizeInfolegLink(item.url, item.normType);
-                const safeBoUrl = sanitizeInfolegLink(item.boUrl || item.url, item.normType);
 
                 return (
                   <div key={item.id} className="bg-white p-4 md:p-6 rounded-lg shadow-sm border border-orange-100 hover:shadow-md transition-shadow flex flex-col justify-between">
@@ -2010,7 +1899,7 @@ const FadecsWorkspace = () => {
                     <div>
                       <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-orange-100">
                         <a
-                          href={safeFullUrl}
+                          href={item.url}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="px-3 py-1.5 bg-orange-500 text-white rounded-md font-bold text-xs hover:bg-orange-600 shadow-sm transition-colors"
@@ -2019,7 +1908,7 @@ const FadecsWorkspace = () => {
                         </a>
                         {item.boUrl && (
                           <a
-                            href={safeBoUrl}
+                            href={item.boUrl}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="px-3 py-1.5 bg-orange-100 text-orange-900 rounded-md font-semibold text-xs hover:bg-orange-200 transition-colors"
@@ -2027,13 +1916,6 @@ const FadecsWorkspace = () => {
                             📜 Ficha Normativa / B.O. ↗
                           </a>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => handleCopyNormLink(item.id, safeFullUrl)}
-                          className="px-2.5 py-1.5 bg-orange-50 border border-orange-200 text-orange-800 rounded-md font-semibold text-[11px] hover:bg-orange-100"
-                        >
-                          {copiedLinkId === item.id ? '✅ Copiado' : '📋 Copiar link'}
-                        </button>
                         {item.rawId && (item.modificaCount > 0 || item.modificadaPorCount > 0) && (
                           <button
                             type="button"
@@ -2309,7 +2191,7 @@ const FadecsWorkspace = () => {
                 <div className="flex-1 bg-gray-50 p-1 md:p-2 overflow-hidden">
                   {activeDocUrl && isValidGoogleUrl(activeDocUrl) ? (
                     <iframe
-                      src={getEmbeddableGoogleUrl(activeDocUrl)}
+                      src={activeDocUrl}
                       className="w-full h-full border-0 rounded shadow-inner"
                       title="Documento Colaborativo"
                     />
@@ -2335,6 +2217,9 @@ const FadecsWorkspace = () => {
                   {messages.length === 0 && <div className="text-center text-xs text-orange-400 mt-4">Comienza el debate...</div>}
                   {messages.map((msg) => {
                     const isMine = msg.email === user.email;
+                    const isMine = msg.uid
+                      ? msg.uid === user.uid
+                      : String(msg.email || '').trim().toLowerCase() === userEmailLower;
                     return (
                       <div key={msg.id} className={`max-w-[90%] md:max-w-[85%] p-2.5 md:p-3 rounded-lg text-xs md:text-sm ${isMine ? 'bg-orange-500 text-white self-end rounded-tr-none shadow-sm' : 'bg-orange-100 text-orange-900 self-start rounded-tl-none border border-orange-200'}`}>
                         <div className="flex items-center justify-between gap-2 mb-1">
