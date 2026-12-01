@@ -66,8 +66,13 @@ const DEFAULT_SALAS_CHAT_DOC_URL = [
 const MAX_MSG_LENGTH = 1000;
 const LIVE_CHAT_LIMIT = 150;
 const NEWS_CACHE_TTL_MS = 30 * 60 * 1000;
+const NEWS_RETENTION_MS = 45 * 24 * 60 * 60 * 1000;
+const NEWS_MAX_PER_AXIS = 10;
+const NEWS_MAX_PER_SOURCE_AXIS = 2;
+const NEWS_MAX_PER_SOURCE_GLOBAL = 8;
+const NEWS_LEAD_CHAR_LIMIT = 260;
 const AUTO_ARCHIVE_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const NEWS_STORAGE_KEY = "jifadecs_2027_rss_cache_v3";
+const NEWS_STORAGE_KEY = "jifadecs_2027_rss_cache_v4";
 const ARCHIVE_CHECK_STORAGE_KEY = "jifadecs_2027_last_archive_check_v3";
 
 const ADMIN_EMAILS = [
@@ -176,11 +181,17 @@ const isValidGoogleUrl = (urlString) => {
   }
 };
 
-// Validador estricto de enlace de articulo: rechaza portadas generales y exige ruta de nota real
+const EXCLUDED_NEWS_URL_SEGMENTS = [
+  '/policiales/', '/policial/', '/deportes/', '/deporte/',
+  '/espectaculos/', '/espectaculo/', '/horoscopo/', '/farandula/',
+  '/pais/', '/mundo/', '/internacionales/', '/internacional/'
+];
+
+// Validador estricto de enlace de articulo: rechaza portadas generales, redirects de Google News y secciones policiales/deportes
 const getDirectArticleUrl = (urlString) => {
   if (!urlString || typeof urlString !== 'string') return '';
   const trimmed = urlString.trim();
-  if (!trimmed || trimmed === '#') return '';
+  if (!trimmed || trimmed === '#' || trimmed.includes('news.google.com')) return '';
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -197,7 +208,79 @@ const getDirectArticleUrl = (urlString) => {
     if (genericPaths.includes(cleanPath.toLowerCase())) {
       return '';
     }
-    return trimmed;
+    const lowerPath = `${cleanPath.toLowerCase()}/`;
+    if (EXCLUDED_NEWS_URL_SEGMENTS.some((seg) => lowerPath.includes(seg))) {
+      return '';
+    }
+    return canonicalizeArticleUrl(trimmed);
+  } catch {
+    return '';
+  }
+};
+
+const NEWS_DOMAIN_MAP = {
+  'rionegro.com.ar': 'Diario Río Negro',
+  'anroca.com.ar': 'ANRoca',
+  'mejorinformado.com': 'Mejor Informado',
+  'elcordillerano.com.ar': 'El Cordillerano',
+  'anbariloche.com.ar': 'ANBariloche',
+  'adnrionegro.com.ar': 'ADN Río Negro',
+  'noticiasnet.com.ar': 'NoticiasNet',
+  'lmcipolletti.com': 'LM Cipolletti',
+  'lmcipolletti.com.ar': 'LM Cipolletti',
+  'lmneuquen.com': 'LM Neuquén',
+  'mase.lmneuquen.com': 'Más Energía',
+  'masp.lmneuquen.com': 'Más Producción',
+  'realidadsm.com': 'Realidad SM',
+  'eldiarioar.com': 'elDiarioAR',
+  'movimientoalternativa.com.ar': 'Movimiento Alternativa',
+  'zapalaya.com.ar': 'Zapala Ya',
+  'fuego24.com': 'Fuego 24',
+  'damenoticias.com': 'Paralelo Sur',
+  'diarioandino.com.ar': 'Diario Andino',
+  'elperiodicoderincon.com.ar': 'El Periódico de Rincón',
+  'laangosturadigital.com.ar': 'La Angostura Digital',
+  'diariamenteneuquen.com.ar': 'Diariamente Neuquén',
+  'neuquenalinstante.com.ar': 'Neuquén al Instante',
+  'elcomahueonline.com': 'El Comahue Online',
+  'neuquenonline.com.ar': 'Neuquén Online',
+  'neuquen24horas.com': 'Neuquén 24 Horas',
+  'alertadigital.ar': 'Alerta Digital',
+  'neuquendigitalnoticias.com.ar': 'Neuquén Digital Noticias',
+  'neuquenweb.com': 'Neuquén Web',
+  'neuqueninforma.gob.ar': 'Neuquén Informa',
+  'cutralcoalinstante.com': 'Cutral Co al Instante',
+  'hechosdezapala.com': 'Hechos de Zapala',
+  'limaynoticias.com': 'Limay Noticias',
+  'vdmnoticias.com': 'VDM Noticias',
+  'riocoloradoinforma.com.ar': 'Río Colorado Informa',
+  'vivoinformado.com.ar': 'Vivo Informado',
+  'hoyvallemedio.ar': 'Hoy Valle Medio',
+  'barilochedigital.com': 'Bariloche Digital',
+  'cipollettidigital.com.ar': 'Cipolletti Digital',
+  'cipo360.com.ar': 'Cipo 360',
+  'diariolapalabra.com.ar': 'Diario La Palabra',
+  'estoquepasa.com.ar': 'Esto Que Pasa',
+  'loprincipal.com.ar': 'Lo Principal',
+  'gnrnoticias.com': 'GNR Noticias',
+  'canal10.com.ar': 'Canal 10 Río Negro',
+  'agencia.farco.org.ar': 'Agencia Farco',
+  'vacamuerta.ar': 'VacaMuerta.ar'
+};
+
+const NON_LOCAL_NEWS_DOMAINS = new Set(['eldiarioar.com', 'agencia.farco.org.ar']);
+const LOCAL_RN_NQ_DOMAINS = new Set(
+  Object.keys(NEWS_DOMAIN_MAP).filter((d) => !NON_LOCAL_NEWS_DOMAINS.has(d))
+);
+const LOCAL_RN_NQ_SOURCE_NAMES = new Set(
+  Array.from(LOCAL_RN_NQ_DOMAINS).map((d) => NEWS_DOMAIN_MAP[d])
+);
+
+const extractUrlHost = (urlString) => {
+  try {
+    let host = new URL(urlString).hostname.toLowerCase();
+    if (host.startsWith('www.')) host = host.slice(4);
+    return host;
   } catch {
     return '';
   }
@@ -205,57 +288,15 @@ const getDirectArticleUrl = (urlString) => {
 
 // Mapeo de nombres de medios segun dominio
 const resolveSourceFromUrl = (urlString, fallbackSource) => {
-  try {
-    let host = new URL(urlString).hostname.toLowerCase();
-    if (host.startsWith('www.')) {
-      host = host.slice(4);
-    }
-    const domainMap = {
-      'rionegro.com.ar': 'Diario Río Negro',
-      'anroca.com.ar': 'ANRoca',
-      'mejorinformado.com': 'Mejor Informado',
-      'elcordillerano.com.ar': 'El Cordillerano',
-      'adnrionegro.com.ar': 'ADN Río Negro',
-      'lmcipolletti.com.ar': 'LM Cipolletti',
-      'lmneuquen.com': 'LM Neuquén',
-      'eldiarioar.com': 'elDiarioAR',
-      'movimientoalternativa.com.ar': 'Movimiento Alternativa',
-      'zapalaya.com.ar': 'Zapala Ya',
-      'fuego24.com': 'Fuego 24',
-      'damenoticias.com': 'Paralelo Sur',
-      'diarioandino.com.ar': 'Diario Andino',
-      'elperiodicoderincon.com.ar': 'El Periódico de Rincón',
-      'laangosturadigital.com.ar': 'La Angostura Digital',
-      'diariamenteneuquen.com.ar': 'Diariamente Neuquén',
-      'neuquenalinstante.com.ar': 'Neuquén al Instante',
-      'elcomahueonline.com': 'El Comahue Online',
-      'neuquenonline.com.ar': 'Neuquén Online',
-      'neuquen24horas.com': 'Neuquén 24 Horas',
-      'alertadigital.ar': 'Alerta Digital',
-      'neuquendigitalnoticias.com.ar': 'Neuquén Digital Noticias',
-      'neuquenweb.com': 'Neuquén Web',
-      'neuqueninforma.gob.ar': 'Neuquén Informa',
-      'cutralcoalinstante.com': 'Cutral Co al Instante',
-      'hechosdezapala.com': 'Hechos de Zapala',
-      'limaynoticias.com': 'Limay Noticias',
-      'vdmnoticias.com': 'VDM Noticias',
-      'riocoloradoinforma.com.ar': 'Río Colorado Informa',
-      'vivoinformado.com.ar': 'Vivo Informado',
-      'hoyvallemedio.ar': 'Hoy Valle Medio',
-      'barilochedigital.com': 'Bariloche Digital',
-      'cipollettidigital.com.ar': 'Cipolletti Digital',
-      'cipo360.com.ar': 'Cipo 360',
-      'diariolapalabra.com.ar': 'Diario La Palabra',
-      'estoquepasa.com.ar': 'Esto Que Pasa',
-      'loprincipal.com.ar': 'Lo Principal',
-      'gnrnoticias.com': 'GNR Noticias',
-      'canal10.com.ar': 'Canal 10 Río Negro'
-    };
-    if (domainMap[host]) return domainMap[host];
-    return fallbackSource || 'Medio Regional';
-  } catch {
-    return fallbackSource || 'Medio Regional';
-  }
+  const host = extractUrlHost(urlString);
+  if (host && NEWS_DOMAIN_MAP[host]) return NEWS_DOMAIN_MAP[host];
+  return fallbackSource || 'Medio Regional';
+};
+
+const isLocalRnNqSource = (urlString, sourceName) => {
+  const host = extractUrlHost(urlString);
+  if (host && LOCAL_RN_NQ_DOMAINS.has(host)) return true;
+  return LOCAL_RN_NQ_SOURCE_NAMES.has(sourceName || '');
 };
 
 // Ciudades, poblados y referencias territoriales de Rio Negro y Neuquen
@@ -279,7 +320,8 @@ const rnNqTerritoryTerms = [
   'alumine', 'loncopue', 'las lajas', 'picun leufu', 'piedra del aguila', 'el chocon',
   'villa el chocon', 'las ovejas', 'andacollo', 'huinganco', 'taquimilan', 'el huecu',
   'mariano moreno', 'las coloradas', 'caviahue', 'copahue', 'buta ranquil',
-  'barrancas', 'sauzal bonito', 'san patricio del chanar', 'el cholar', 'tricao malal'
+  'barrancas', 'sauzal bonito', 'san patricio del chanar', 'el cholar', 'tricao malal',
+  'unco', 'fadecs', 'unter', 'aten', 'adunc', 'soyem', 'calcatreu', 'alpat'
 ];
 
 // Otras provincias y ciudades fuera de Rio Negro y Neuquen
@@ -294,39 +336,74 @@ const excludedOtherProvincesAndCities = [
   'posadas', 'corrientes', 'entre rios', 'parana'
 ];
 
-// Palabras prohibidas globales
+// Palabras prohibidas globales (evaluadas con limite de palabra para evitar falsos positivos como "aprobo" vs "robo")
 const globalExclusions = [
-  'accidente', 'choque', 'volco', 'vuelco', 'muerto', 'fallecio', 'fallecido', 'fatal',
-  'policial', 'detenido', 'robo', 'asaltaron', 'crimen', 'homicidio', 'autopsia',
-  'clima', 'pronostico', 'meteorologico', 'futbol', 'torneo', 'partido', 'colapinto',
-  'papa francisco', 'vaticano', 'espectaculo', 'famosos', 'farandula', 'horoscopo',
-  'arroyo', 'cayo al', 'cruzar el', 'cruzaba', 'rescate', 'rescataron', 'bomberos',
-  'ahogado', 'desaparecido', 'buscan a', 'ambulancia', 'heridos', 'hospitalizaron'
+  'accidente', 'choque', 'choco', 'colision', 'siniestro vial', 'volco', 'vuelco',
+  'muerto', 'fallecio', 'fallecido', 'fatal',
+  'policial', 'policiales', 'detenido', 'detenidos', 'detuvieron', 'comisaria', '911',
+  'robo', 'robos', 'robaron', 'asalto', 'asaltaron', 'hurto', 'fuga',
+  'allanaron', 'allanamiento', 'secuestraron', 'pedido de captura',
+  'machete', 'machetazos', 'golpear', 'disparo', 'balazo', 'tiroteo', 'armas', 'municiones',
+  'crimen', 'homicidio', 'autopsia', 'estafa', 'narcotrafico',
+  'incendio', 'incendios', 'fuego arraso', 'controles sobre el fuego',
+  'pronostico del tiempo', 'alerta meteorologico', 'meteorologico',
+  'futbol', 'colapinto', 'superliga', 'copa libertadores', 'primera division',
+  'torneo', 'campeonato', 'campeones', 'campeonas',
+  'torneo apertura', 'torneo clausura', 'boca juniors', 'river plate', 'seleccion argentina',
+  'papa francisco', 'vaticano', 'espectaculo', 'espectaculos', 'famosos', 'farandula',
+  'horoscopo', 'gran hermano', 'quiniela', 'loteria', 'telekino',
+  'cayo al arroyo', 'cayo al canal', 'rescataron', 'ahogado', 'buscan a',
+  'ambulancia', 'herido', 'heridos', 'heridas', 'hospitalizaron'
 ];
 
-const isRnOrNqNews = (normText, sourceName) => {
-  for (const otherPlace of excludedOtherProvincesAndCities) {
-    if (normText.includes(otherPlace)) {
-      return false;
-    }
+const NEWS_WORD_REGEX_CACHE = new Map();
+const hasWordTerm = (normText, term) => {
+  if (!normText) return false;
+  let re = NEWS_WORD_REGEX_CACHE.get(term);
+  if (!re) {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    re = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`);
+    NEWS_WORD_REGEX_CACHE.set(term, re);
   }
-  if (rnNqTerritoryTerms.some(term => normText.includes(term))) {
+  return re.test(normText);
+};
+
+const isRnOrNqNews = (normTitle, normLead, sourceName, urlString = '') => {
+  if (rnNqTerritoryTerms.some((term) => hasWordTerm(normTitle, term))) {
+    return true;
+  }
+  if (excludedOtherProvincesAndCities.some((other) => hasWordTerm(normTitle, other))) {
+    return false;
+  }
+  if (rnNqTerritoryTerms.some((term) => hasWordTerm(normLead, term))) {
+    return true;
+  }
+  if (excludedOtherProvincesAndCities.some((other) => hasWordTerm(normLead, other))) {
+    return false;
+  }
+  if (isLocalRnNqSource(urlString, sourceName)) {
     return true;
   }
   const normSource = normalizeText(sourceName || '');
-  return rnNqTerritoryTerms.some(term => normSource.includes(term));
+  return rnNqTerritoryTerms.some((term) => hasWordTerm(normSource, term));
 };
 
-const WORD_BOUNDARY_NEWS_TERMS = new Set([
-  'ate', 'esi', 'trans', 'rigi', 'unco', 'fuco', 'unter', 'adunc', 'lgbti'
+const PREFIX_NEWS_TERMS = new Set([
+  'extractiv', 'feminism', 'hacina', 'trabajador', 'despido', 'alquiler', 'mineria', 'minero', 'minera'
 ]);
+const NEWS_PREFIX_REGEX_CACHE = new Map();
 
 const hasStrictNewsTerm = (normText, term) => {
-  if (WORD_BOUNDARY_NEWS_TERMS.has(term)) {
-    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return new RegExp(`\\b${escaped}\\b`).test(normText);
+  if (PREFIX_NEWS_TERMS.has(term)) {
+    let re = NEWS_PREFIX_REGEX_CACHE.get(term);
+    if (!re) {
+      const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      re = new RegExp(`(?:^|[^a-z0-9])${escaped}`);
+      NEWS_PREFIX_REGEX_CACHE.set(term, re);
+    }
+    return re.test(normText);
   }
-  return normText.includes(term);
+  return hasWordTerm(normText, term);
 };
 
 const canonicalizeArticleUrl = (urlString) => {
@@ -343,45 +420,52 @@ const canonicalizeArticleUrl = (urlString) => {
   }
 };
 
-const matchesCategoryStrictly = (realTitle, realDesc, sourceName, category) => {
-  const normText = normalizeText(`${realTitle} ${realDesc}`);
+const matchesCategoryStrictly = (realTitle, realDesc, sourceName, category, urlString = '') => {
+  const normTitle = normalizeText(realTitle);
+  const normLead = normalizeText((realDesc || '').slice(0, NEWS_LEAD_CHAR_LIMIT));
+  const normText = `${normTitle} ${normLead}`.trim();
 
   for (const badWord of globalExclusions) {
-    if (normText.includes(badWord)) return false;
+    if (hasWordTerm(normText, badWord)) return false;
   }
 
-  if (!isRnOrNqNews(normText, sourceName)) {
+  if (!isRnOrNqNews(normTitle, normLead, sourceName, urlString)) {
     return false;
   }
 
   if (category === 'Extractivismo y Minería') {
     const coreResource = [
-      'extractiv', 'mineria', 'minero', 'minera', 'fracking', 'hidrocarburo',
-      'petroleo', 'petrolera', 'litio', 'uranio', 'oleoducto', 'vaca muerta',
-      'golfo san matias', 'megamineria', 'calcatreu', 'represa', 'gasoducto'
+      'extractiv', 'mineria', 'minero', 'minera', 'fracking', 'hidrocarburo', 'hidrocarburos',
+      'petroleo', 'petrolera', 'petrolero', 'litio', 'uranio', 'oleoducto', 'vaca muerta',
+      'golfo san matias', 'megamineria', 'calcatreu', 'represa', 'gasoducto', 'gnl', 'lng'
     ];
     const socialImpact = [
       'agua', 'comunidad', 'ambiental', 'socioambiental', 'contaminacion', 'derrame',
       'territorio', 'audiencia', 'asamblea', 'vecinos', 'rechazo', 'impacto',
-      'explotacion', 'pasivo', 'recurso', 'inversion', 'aprobacion', 'proyecto', 'sismo'
+      'explotacion', 'pasivo', 'recurso', 'inversion', 'aprobacion', 'proyecto', 'sismo',
+      'exportacion', 'regalias', 'produccion'
     ];
-    return coreResource.some(w => hasStrictNewsTerm(normText, w)) && socialImpact.some(w => hasStrictNewsTerm(normText, w));
+    return coreResource.some(w => hasStrictNewsTerm(normTitle, w)) && socialImpact.some(w => hasStrictNewsTerm(normText, w));
   }
 
   if (category === 'Desigualdades Socio-Territoriales') {
     const inequalityTerms = [
-      'pobreza', 'indigencia', 'desigualdad', 'alquiler', 'vivienda', 'habitacional',
-      'barrio popular', 'toma de tierra', 'asentamiento', 'tarifazo', 'servicios basicos',
-      'vulnerabilidad', 'acceso al agua', 'canasta basica', 'hacina'
+      'pobreza', 'indigencia', 'desigualdad', 'alquiler', 'vivienda', 'viviendas', 'habitacional',
+      'barrio popular', 'barrios populares', 'toma de tierra', 'toma de tierras', 'asentamiento',
+      'tarifazo', 'tarifas', 'servicios basicos', 'vulnerabilidad', 'acceso al agua', 'agua potable',
+      'canasta basica', 'hacina', 'loteo', 'loteos', 'emergencia habitacional', 'neuquen habita',
+      'ipvu', 'ippv', 'desalojo', 'desalojos', 'comedor comunitario', 'comedores', 'cloacas',
+      'red de gas', 'transporte publico', 'boleto estudiantil', 'emergencia alimentaria'
     ];
     return inequalityTerms.some(w => hasStrictNewsTerm(normText, w));
   }
 
   if (category === 'Configuraciones y Reformas Laborales') {
     const laborTerms = [
-      'reforma laboral', 'precarizacion', 'despido', 'sindicato', 'gremio',
-      'trabajador', 'paritaria', 'huelga', 'convenio colectivo', 'ajuste',
-      'flexibilizacion', 'empleo', 'salario', 'estabilidad laboral', 'ate', 'unter', 'adunc'
+      'reforma laboral', 'precarizacion', 'despido', 'sindicato', 'gremio', 'gremios',
+      'trabajador', 'paritaria', 'paritarias', 'huelga', 'paro docente', 'convenio colectivo',
+      'flexibilizacion', 'estabilidad laboral', 'preventivo de crisis', 'conflicto laboral',
+      'reclamo salarial', 'desdoblamiento salarial', 'ate', 'unter', 'aten', 'adunc', 'soyem'
     ];
     return laborTerms.some(w => hasStrictNewsTerm(normText, w));
   }
@@ -394,14 +478,17 @@ const matchesCategoryStrictly = (realTitle, realDesc, sourceName, category) => {
   if (category === 'Perspectiva de Género') {
     const genderTerms = [
       'perspectiva de genero', 'violencia de genero', 'violencia machista', 'feminism',
-      'disidencia', 'diversidad sexual', 'lgbti', 'trans', 'travesti', 'tareas de cuidado',
-      'patriarcado', 'femicidio', 'aborto', 'esi', 'paridad de genero', 'ni una menos'
+      'disidencia', 'diversidad sexual', 'lgbti', 'lgbtiq', 'trans', 'travesti', 'tareas de cuidado',
+      'patriarcado', 'femicidio', 'aborto', 'esi', 'paridad de genero', 'ni una menos', '8m'
     ];
     return genderTerms.some(w => hasStrictNewsTerm(normText, w));
   }
 
   if (category === 'UNCo (Fiske Menuco / Neuquén)') {
-    const uncoTerms = ['unco', 'universidad nacional del comahue', 'fadecs', 'comahue', 'fiske menuco', 'adunc', 'fuco'];
+    const uncoTerms = [
+      'unco', 'universidad nacional del comahue', 'universidad del comahue',
+      'fadecs', 'fiske menuco', 'adunc', 'fuco', 'facultad de derecho y ciencias sociales'
+    ];
     return uncoTerms.some(w => hasStrictNewsTerm(normText, w));
   }
 
@@ -685,14 +772,37 @@ const thematicFeeds = [
   }
 ];
 
-// RSS directos verificados de medios regionales (servidos via endpoint propio /api/rss en Cloudflare Worker)
+// RSS directos verificados de medios locales de Rio Negro y Neuquen (servidos via /api/rss con cache de 20 min en Cloudflare)
 const regionalDirectFeeds = [
+  'https://www.anroca.com.ar/rss/noticias',
   'https://www.rionegro.com.ar/feed/',
+  'https://www.lmcipolletti.com/rss/home.xml',
+  'https://www.cipo360.com.ar/rss/noticias',
   'https://www.adnrionegro.com.ar/feed/',
-  'https://agencia.farco.org.ar/feed/'
+  'https://www.noticiasnet.com.ar/rss/noticias',
+  'https://www.elcordillerano.com.ar/rss/noticias',
+  'https://www.anbariloche.com.ar/rss/noticias',
+  'https://barilochedigital.com/feed/',
+  'https://www.lmneuquen.com/rss/politica.xml',
+  'https://www.lmneuquen.com/rss/economia.xml',
+  'https://mase.lmneuquen.com/rss/home.xml',
+  'https://www.mejorinformado.com/feed/',
+  'https://www.diariamenteneuquen.com.ar/rss/noticias',
+  'https://www.neuqueninforma.gob.ar/rss/noticias',
+  'https://www.diarioandino.com.ar/rss/noticias',
+  'https://realidadsm.com/feed/',
+  'https://cutralcoalinstante.com/feed/'
 ];
 
 const NEWS_AXIS_TAGS = thematicFeeds.map((f) => f.tag);
+const NEWS_CLASSIFICATION_ORDER = [
+  'UNCo (Fiske Menuco / Neuquén)',
+  'Políticas de Inversión (RIGI / Súper RIGI)',
+  'Perspectiva de Género',
+  'Desigualdades Socio-Territoriales',
+  'Extractivismo y Minería',
+  'Configuraciones y Reformas Laborales'
+];
 
 const DEFAULT_ROOMS = [
   { id: 'sala-1', name: 'Monografía 1', allowedEmails: [] },
@@ -1386,17 +1496,23 @@ const FadecsWorkspace = () => {
     }
   };
 
-  // 5. Busqueda de noticias (stale-while-revalidate + JSON pre-filtrado + endpoint propio /api/rss en Cloudflare Worker)
+  // 5. Busqueda incremental de noticias regionales (acumula historial valido + JSON pre-filtrado + RSS directos via /api/rss)
   const fetchLiveNews = async (forceRefresh = false) => {
     if (rssFetchingRef.current) return;
 
     const now = Date.now();
     let cacheFresh = false;
+    let previousCachedItems = [];
     try {
       const rawCache = localStorage.getItem(NEWS_STORAGE_KEY);
       if (rawCache) {
         const parsedCache = JSON.parse(rawCache);
         if (parsedCache && Array.isArray(parsedCache.items) && parsedCache.items.length > 0) {
+          previousCachedItems = parsedCache.items.filter((it) => {
+            if (!it || it.isFallback || !it.url || !it.title || !it.tag) return false;
+            const pubMs = Number(it.publishedAtMs) || 0;
+            return pubMs === 0 || (now - pubMs) <= NEWS_RETENTION_MS;
+          });
           setNewsList(parsedCache.items);
           if (parsedCache.updatedAt) setNewsUpdatedAt(parsedCache.updatedAt);
           if (!forceRefresh && Number(parsedCache.timestamp) > 0 && now - Number(parsedCache.timestamp) < NEWS_CACHE_TTL_MS) {
@@ -1429,7 +1545,7 @@ const FadecsWorkspace = () => {
       const rawCleanDesc = stripHtml(item.description || '');
       const realDesc = normalizeText(rawCleanDesc) === normalizeText(cleanTitle) ? '' : rawCleanDesc;
 
-      if (!matchesCategoryStrictly(cleanTitle, realDesc, sourceName, tag)) {
+      if (!matchesCategoryStrictly(cleanTitle, realDesc, sourceName, tag, directLink)) {
         return null;
       }
 
@@ -1473,7 +1589,7 @@ const FadecsWorkspace = () => {
     };
 
     try {
-      // A. Cargar JSON pre-filtrado generado por GitHub Actions (carga instantanea y sin limites externos)
+      // A. Cargar JSON pre-filtrado e incremental generado por GitHub Actions (23 medios locales de RN y NQ)
       const staticPromise = (async () => {
         try {
           const res = await fetch('/data/noticias-actualizadas.json', { cache: forceRefresh ? 'no-cache' : 'default' });
@@ -1486,22 +1602,12 @@ const FadecsWorkspace = () => {
         }
       })();
 
-      // B. Consultar feeds tematicos y RSS directos regionales via endpoint propio /api/rss (cache 20 min en Cloudflare)
-      const thematicPromises = thematicFeeds.map(async (feed) => {
-        const rawItems = await fetchViaWorkerRss(feed.rss);
-        const matched = [];
-        for (const item of rawItems) {
-          const parsed = parseRawFeedItem(item, feed.tag);
-          if (parsed) matched.push(parsed);
-        }
-        return matched;
-      });
-
+      // B. Consultar RSS directos de medios locales de Rio Negro y Neuquen via /api/rss (cache 20 min en Cloudflare)
       const directPromises = regionalDirectFeeds.map(async (rssUrl) => {
         const rawItems = await fetchViaWorkerRss(rssUrl);
         const matched = [];
         for (const item of rawItems) {
-          for (const tag of NEWS_AXIS_TAGS) {
+          for (const tag of NEWS_CLASSIFICATION_ORDER) {
             const parsed = parseRawFeedItem(item, tag);
             if (parsed) {
               matched.push(parsed);
@@ -1512,55 +1618,105 @@ const FadecsWorkspace = () => {
         return matched;
       });
 
-      const [staticRes, thematicResults, directResults] = await Promise.all([
+      const [staticRes, directResults] = await Promise.all([
         staticPromise,
-        Promise.all(thematicPromises),
         Promise.all(directPromises)
       ]);
 
-      // Agrupar por eje, ordenar cronologicamente ANTES de recortar a top 5 por eje
+      // Agrupar por eje combinando feeds en vivo + JSON pre-filtrado + historial valido en cache (sin borrar previas)
       const byAxis = new Map(NEWS_AXIS_TAGS.map((tag) => [tag, []]));
       const allLiveCandidates = [
         ...directResults.flat(),
-        ...thematicResults.flat(),
-        ...staticRes.items
+        ...staticRes.items,
+        ...previousCachedItems
       ];
 
       for (const item of allLiveCandidates) {
         if (!item?.url || !item?.title || !item?.tag) continue;
-        if (!matchesCategoryStrictly(item.title, item.snippet || '', item.source || '', item.tag)) continue;
+        const cleanUrl = getDirectArticleUrl(item.url);
+        if (!cleanUrl) continue;
+        const resolvedSource = resolveSourceFromUrl(cleanUrl, item.source || '');
+        if (!matchesCategoryStrictly(item.title, item.snippet || '', resolvedSource, item.tag, cleanUrl)) continue;
         if (!byAxis.has(item.tag)) byAxis.set(item.tag, []);
         byAxis.get(item.tag).push({
           ...item,
+          url: cleanUrl,
+          source: resolvedSource,
           publishedAtMs: Number(item.publishedAtMs) || 0
         });
       }
 
+      // Seleccion con diversidad de medios (evita que 1 o 2 diarios acaparen todo)
       const seenUrls = new Set();
       const seenTitleHashes = new Set();
+      const globalSourceCounts = new Map();
+      const axisCounts = new Map();
       const freshSelected = [];
 
       for (const tag of NEWS_AXIS_TAGS) {
-        const sortedAxis = (byAxis.get(tag) || []).sort(
-          (a, b) => (b.publishedAtMs || 0) - (a.publishedAtMs || 0)
-        );
-        let axisCount = 0;
+        const sortedAxis = (byAxis.get(tag) || []).sort((a, b) => {
+          const timeDiff = (b.publishedAtMs || 0) - (a.publishedAtMs || 0);
+          if (timeDiff !== 0) return timeDiff;
+          const localA = isLocalRnNqSource(a.url, a.source) ? 1 : 0;
+          const localB = isLocalRnNqSource(b.url, b.source) ? 1 : 0;
+          return localB - localA;
+        });
+
+        const dedupAxis = [];
+        const localUrls = new Set();
+        const localTitles = new Set();
         for (const item of sortedAxis) {
           const urlKey = canonicalizeArticleUrl(item.url);
           const titleKey = createDeterministicHash(item.title);
           if (seenUrls.has(urlKey) || seenTitleHashes.has(titleKey)) continue;
+          if (localUrls.has(urlKey) || localTitles.has(titleKey)) continue;
+          localUrls.add(urlKey);
+          localTitles.add(titleKey);
+          dedupAxis.push(item);
+        }
+
+        const axisSourceCounts = new Map();
+        const axisSelected = [];
+
+        const tryAddItem = (item, maxPerSourceAxis, maxPerSourceGlobal) => {
+          const src = item.source || 'Medio Regional';
+          if ((axisSourceCounts.get(src) || 0) >= maxPerSourceAxis) return false;
+          if ((globalSourceCounts.get(src) || 0) >= maxPerSourceGlobal) return false;
+          const urlKey = canonicalizeArticleUrl(item.url);
+          const titleKey = createDeterministicHash(item.title);
+          if (seenUrls.has(urlKey) || seenTitleHashes.has(titleKey)) return false;
           seenUrls.add(urlKey);
           seenTitleHashes.add(titleKey);
-          freshSelected.push(item);
-          axisCount += 1;
-          if (axisCount >= 5) break;
+          axisSourceCounts.set(src, (axisSourceCounts.get(src) || 0) + 1);
+          globalSourceCounts.set(src, (globalSourceCounts.get(src) || 0) + 1);
+          axisSelected.push(item);
+          return true;
+        };
+
+        // Pasada 1: diversidad estricta (maximo 2 notas por medio en el eje)
+        for (const item of dedupAxis) {
+          if (axisSelected.length >= NEWS_MAX_PER_AXIS) break;
+          tryAddItem(item, NEWS_MAX_PER_SOURCE_AXIS, NEWS_MAX_PER_SOURCE_GLOBAL);
         }
+
+        // Pasada 2: si el eje quedo con pocas notas (< 5), relajar levemente sin monopolizar
+        if (axisSelected.length < 5) {
+          for (const item of dedupAxis) {
+            if (axisSelected.length >= 5) break;
+            tryAddItem(item, NEWS_MAX_PER_SOURCE_AXIS + 1, NEWS_MAX_PER_SOURCE_GLOBAL + 4);
+          }
+        }
+
+        axisCounts.set(tag, axisSelected.length);
+        freshSelected.push(...axisSelected);
       }
 
       freshSelected.sort((a, b) => (b.publishedAtMs || 0) - (a.publishedAtMs || 0));
 
+      // Solo usar fallbackNews como respaldo en ejes que queden con menos de 2 notas reales
       const mergedList = [...freshSelected];
       for (const fb of fallbackNews) {
+        if ((axisCounts.get(fb.tag) || 0) >= 2) continue;
         const urlKey = canonicalizeArticleUrl(fb.url);
         const titleKey = createDeterministicHash(fb.title);
         if (!seenUrls.has(urlKey) && !seenTitleHashes.has(titleKey)) {
@@ -1583,7 +1739,7 @@ const FadecsWorkspace = () => {
         // Ignorar si el almacenamiento local esta lleno
       }
     } catch (err) {
-      console.error('Error al actualizar feeds tematicos, manteniendo cache/base:', err);
+      console.error('Error al actualizar feeds regionales, manteniendo cache/base:', err);
     } finally {
       rssFetchingRef.current = false;
       setLoadingNews(false);

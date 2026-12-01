@@ -1,10 +1,17 @@
-"""Generador pre-filtrado de noticias regionales (Río Negro y Neuquén) para JIFADECS 2027.
+"""Generador incremental y pre-filtrado de noticias regionales (Río Negro y Neuquén) para JIFADECS 2027.
 
-Replica de manera estricta los mismos filtros territoriales, exclusiones globales,
-criterios por eje y validación de enlaces directos que src/App.jsx, sin relajar
-ninguna condición.
+Características principales:
+- Acumulación incremental: conserva noticias válidas de los últimos 45 días en lugar de borrar
+  el archivo anterior cuando entran pocas notas nuevas.
+- Cobertura regional amplia: consulta más de 20 feeds RSS directos verificados de medios locales
+  de Río Negro y Neuquén (Alto Valle, Valle Medio, Valle Inferior, Zona Andina, Neuquén Capital,
+  Comarca Petrolera y Cordillera).
+- Filtros precisos con límites de palabra (\b): evita falsos negativos como "aprobó" vs "robo",
+  "cabaña"/"acaba" vs "CABA", "resalta" vs "Salta", "cambio climático" vs "clima".
+- Diversidad de medios: limita la repetición de un mismo diario por eje y de forma global.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import html
@@ -16,18 +23,35 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 OUTPUT_PATH = os.path.join("public", "data", "noticias-actualizadas.json")
-MAX_PER_AXIS = 6
+MAX_PER_AXIS = 10
+MAX_PER_SOURCE_PER_AXIS = 2
+MAX_PER_SOURCE_GLOBAL = 8
+RETENTION_DAYS = 45
+RETENTION_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000
+LEAD_CHAR_LIMIT = 260
 REQUEST_TIMEOUT = 10
 MAX_RSS_BYTES = 1_500_000
+
+EXCLUDED_URL_SEGMENTS = (
+    "/policiales/", "/policial/", "/deportes/", "/deporte/",
+    "/espectaculos/", "/espectaculo/", "/horoscopo/", "/farandula/",
+    "/pais/", "/mundo/", "/internacionales/", "/internacional/",
+)
 
 DOMAIN_MAP = {
     "rionegro.com.ar": "Diario Río Negro",
     "anroca.com.ar": "ANRoca",
     "mejorinformado.com": "Mejor Informado",
     "elcordillerano.com.ar": "El Cordillerano",
+    "anbariloche.com.ar": "ANBariloche",
     "adnrionegro.com.ar": "ADN Río Negro",
+    "noticiasnet.com.ar": "NoticiasNet",
+    "lmcipolletti.com": "LM Cipolletti",
     "lmcipolletti.com.ar": "LM Cipolletti",
     "lmneuquen.com": "LM Neuquén",
+    "mase.lmneuquen.com": "Más Energía",
+    "masp.lmneuquen.com": "Más Producción",
+    "realidadsm.com": "Realidad SM",
     "eldiarioar.com": "elDiarioAR",
     "movimientoalternativa.com.ar": "Movimiento Alternativa",
     "zapalaya.com.ar": "Zapala Ya",
@@ -61,7 +85,13 @@ DOMAIN_MAP = {
     "gnrnoticias.com": "GNR Noticias",
     "canal10.com.ar": "Canal 10 Río Negro",
     "agencia.farco.org.ar": "Agencia Farco",
+    "vacamuerta.ar": "VacaMuerta.ar",
 }
+
+# Medios estrictamente locales de Río Negro y Neuquén (excluye medios nacionales como elDiarioAR o Farco)
+NON_LOCAL_DOMAINS = {"eldiarioar.com", "agencia.farco.org.ar"}
+LOCAL_RN_NQ_DOMAINS = {d for d in DOMAIN_MAP if d not in NON_LOCAL_DOMAINS}
+LOCAL_RN_NQ_SOURCE_NAMES = {DOMAIN_MAP[d] for d in LOCAL_RN_NQ_DOMAINS}
 
 RN_NQ_TERRITORY_TERMS = [
     "rio negro", "neuquen", "rionegrino", "rionegrina", "neuquino", "neuquina",
@@ -84,6 +114,7 @@ RN_NQ_TERRITORY_TERMS = [
     "villa el chocon", "las ovejas", "andacollo", "huinganco", "taquimilan", "el huecu",
     "mariano moreno", "las coloradas", "caviahue", "copahue", "buta ranquil",
     "barrancas", "sauzal bonito", "san patricio del chanar", "el cholar", "tricao malal",
+    "unco", "fadecs", "unter", "aten", "adunc", "soyem", "calcatreu", "alpat",
 ]
 
 EXCLUDED_OTHER_PROVINCES = [
@@ -97,46 +128,85 @@ EXCLUDED_OTHER_PROVINCES = [
     "posadas", "corrientes", "entre rios", "parana",
 ]
 
+# Exclusiones evaluadas con límite de palabra (\b) para evitar falsos positivos
+# (ej: "aprobo" no matchea "robo", "cambio climatico" no matchea "pronostico", "partido politico" no matchea "futbol")
 GLOBAL_EXCLUSIONS = [
-    "accidente", "choque", "volco", "vuelco", "muerto", "fallecio", "fallecido", "fatal",
-    "policial", "detenido", "robo", "asaltaron", "crimen", "homicidio", "autopsia",
-    "clima", "pronostico", "meteorologico", "futbol", "torneo", "partido", "colapinto",
-    "papa francisco", "vaticano", "espectaculo", "famosos", "farandula", "horoscopo",
-    "arroyo", "cayo al", "cruzar el", "cruzaba", "rescate", "rescataron", "bomberos",
-    "ahogado", "desaparecido", "buscan a", "ambulancia", "heridos", "hospitalizaron",
+    "accidente", "choque", "choco", "colision", "siniestro vial", "volco", "vuelco",
+    "muerto", "fallecio", "fallecido", "fatal",
+    "policial", "policiales", "detenido", "detenidos", "detuvieron", "comisaria", "911",
+    "robo", "robos", "robaron", "asalto", "asaltaron", "hurto", "fuga",
+    "allanaron", "allanamiento", "secuestraron", "pedido de captura",
+    "machete", "machetazos", "golpear", "disparo", "balazo", "tiroteo", "armas", "municiones",
+    "crimen", "homicidio", "autopsia", "estafa", "narcotrafico",
+    "incendio", "incendios", "fuego arraso", "controles sobre el fuego",
+    "pronostico del tiempo", "alerta meteorologico", "meteorologico",
+    "futbol", "colapinto", "superliga", "copa libertadores", "primera division",
+    "torneo", "campeonato", "campeones", "campeonas",
+    "torneo apertura", "torneo clausura", "boca juniors", "river plate", "seleccion argentina",
+    "papa francisco", "vaticano", "espectaculo", "espectaculos", "famosos", "farandula",
+    "horoscopo", "gran hermano", "quiniela", "loteria", "telekino",
+    "cayo al arroyo", "cayo al canal", "rescataron", "ahogado", "buscan a",
+    "ambulancia", "herido", "heridos", "heridas", "hospitalizaron",
 ]
 
 THEMATIC_FEEDS = [
     {
         "tag": "Extractivismo y Minería",
-        "rss": 'https://news.google.com/rss/search?q=extractivismo+OR+megamineria+OR+fracking+OR+Calcatreu+OR+"Golfo+San+Matias"+agua+OR+ambiental+"Rio+Negro"+OR+Neuquen+-accidente+-choque&hl=es-419&gl=AR&ceid=AR:es-419',
+        "rss": 'https://news.google.com/rss/search?q=(extractivismo+OR+megamineria+OR+fracking+OR+Calcatreu+OR+"Golfo+San+Matias"+OR+oleoducto)+(agua+OR+ambiental+OR+comunidad)+("Rio+Negro"+OR+Neuquen)+-accidente+-choque&hl=es-419&gl=AR&ceid=AR:es-419',
     },
     {
         "tag": "Desigualdades Socio-Territoriales",
-        "rss": 'https://news.google.com/rss/search?q=pobreza+OR+desigualdad+OR+alquileres+OR+habitacional+OR+"barrios+populares"+"Rio+Negro"+OR+Neuquen+OR+Cipolletti+OR+Bariloche+OR+Roca+-accidente+-choque&hl=es-419&gl=AR&ceid=AR:es-419',
+        "rss": 'https://news.google.com/rss/search?q=(pobreza+OR+desigualdad+OR+alquileres+OR+habitacional+OR+"barrios+populares")+("Rio+Negro"+OR+Neuquen+OR+Cipolletti+OR+Bariloche+OR+"General+Roca")+-accidente+-choque&hl=es-419&gl=AR&ceid=AR:es-419',
     },
     {
         "tag": "Configuraciones y Reformas Laborales",
-        "rss": 'https://news.google.com/rss/search?q="reforma+laboral"+OR+precarizacion+OR+despidos+OR+paritarias+OR+Unter+OR+ATE+"Rio+Negro"+OR+Neuquen+OR+Roca+-accidente+-choque&hl=es-419&gl=AR&ceid=AR:es-419',
+        "rss": 'https://news.google.com/rss/search?q=("reforma+laboral"+OR+precarizacion+OR+despidos+OR+paritarias+OR+Unter+OR+ATEN+OR+ATE)+("Rio+Negro"+OR+Neuquen+OR+"General+Roca"+OR+Bariloche)+-accidente+-choque&hl=es-419&gl=AR&ceid=AR:es-419',
     },
     {
         "tag": "Políticas de Inversión (RIGI / Súper RIGI)",
-        "rss": 'https://news.google.com/rss/search?q=RIGI+OR+"Super+RIGI"+inversiones+"Rio+Negro"+OR+Neuquen+OR+"Vaca+Muerta"+-accidente+-futbol&hl=es-419&gl=AR&ceid=AR:es-419',
+        "rss": 'https://news.google.com/rss/search?q=(RIGI+OR+"Super+RIGI"+OR+"grandes+inversiones")+("Rio+Negro"+OR+Neuquen+OR+"Vaca+Muerta")+-accidente+-futbol&hl=es-419&gl=AR&ceid=AR:es-419',
     },
     {
         "tag": "Perspectiva de Género",
-        "rss": 'https://news.google.com/rss/search?q="violencia+de+genero"+OR+"perspectiva+de+genero"+OR+feminismo+OR+femicidio+OR+LGBTIQ+"Rio+Negro"+OR+Neuquen+OR+Roca+OR+Bariloche+-accidente+-choque+-papa&hl=es-419&gl=AR&ceid=AR:es-419',
+        "rss": 'https://news.google.com/rss/search?q=("violencia+de+genero"+OR+"perspectiva+de+genero"+OR+feminismo+OR+femicidio+OR+LGBTIQ)+("Rio+Negro"+OR+Neuquen+OR+"General+Roca"+OR+Bariloche)+-accidente+-choque&hl=es-419&gl=AR&ceid=AR:es-419',
     },
     {
         "tag": "UNCo (Fiske Menuco / Neuquén)",
-        "rss": 'https://news.google.com/rss/search?q="Universidad+Nacional+del+Comahue"+OR+UNCo+OR+FADECS+OR+ADUNC+"General+Roca"+OR+"Fiske+Menuco"+OR+Neuquen+-accidente+-futbol&hl=es-419&gl=AR&ceid=AR:es-419',
+        "rss": 'https://news.google.com/rss/search?q=("Universidad+Nacional+del+Comahue"+OR+UNCo+OR+FADECS+OR+ADUNC)+("General+Roca"+OR+"Fiske+Menuco"+OR+Neuquen+OR+"Rio+Negro")+-accidente+-futbol&hl=es-419&gl=AR&ceid=AR:es-419',
     },
 ]
 
-# RSS directos verificados de medios regionales de Río Negro y Neuquén (evitan enlaces ofuscados de Google News)
+# RSS directos verificados de medios locales de Río Negro y Neuquén + agencia comunitaria
 REGIONAL_DIRECT_FEEDS = [
+    # General Roca / Alto Valle (RN)
+    "https://www.anroca.com.ar/rss/noticias",
     "https://www.rionegro.com.ar/feed/",
+    # Cipolletti (RN)
+    "https://www.lmcipolletti.com/rss/home.xml",
+    "https://www.cipo360.com.ar/rss/noticias",
+    # Viedma / Valle Inferior / Río Colorado (RN)
     "https://www.adnrionegro.com.ar/feed/",
+    "https://www.noticiasnet.com.ar/rss/noticias",
+    "https://www.loprincipal.com.ar/feed/",
+    "https://riocoloradoinforma.com.ar/feed/",
+    # Bariloche / Zona Andina (RN)
+    "https://www.elcordillerano.com.ar/rss/noticias",
+    "https://www.anbariloche.com.ar/rss/noticias",
+    "https://barilochedigital.com/feed/",
+    # Neuquén Capital / Confluencia / Energía (NQ)
+    "https://www.lmneuquen.com/rss/politica.xml",
+    "https://www.lmneuquen.com/rss/economia.xml",
+    "https://www.lmneuquen.com/rss/neuquen.xml",
+    "https://mase.lmneuquen.com/rss/home.xml",
+    "https://www.mejorinformado.com/feed/",
+    "https://www.diariamenteneuquen.com.ar/rss/noticias",
+    "https://www.neuqueninforma.gob.ar/rss/noticias",
+    # Interior de Neuquén (Cordillera y Comarca Petrolera)
+    "https://www.diarioandino.com.ar/rss/noticias",
+    "https://www.laangosturadigital.com.ar/feed/",
+    "https://realidadsm.com/feed/",
+    "https://cutralcoalinstante.com/feed/",
+    # Medios comunitarios
     "https://agencia.farco.org.ar/feed/",
 ]
 
@@ -144,6 +214,8 @@ ALL_CATEGORIES = [f["tag"] for f in THEMATIC_FEEDS]
 TRACKING_PARAMS = {"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid"}
 GENERIC_PATHS = {"/index.html", "/home", "/inicio", "/portada", "/noticias", "/secciones"}
 MESES_ES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+
+_REGEX_CACHE: dict[str, re.Pattern] = {}
 
 
 def normalize_text(text: str) -> str:
@@ -158,6 +230,16 @@ def normalize_text(text: str) -> str:
       .replace("ú", "u")
       .replace("ü", "u")
   )
+
+
+def has_word_term(norm_text: str, term: str) -> bool:
+  if not norm_text:
+    return False
+  pat = _REGEX_CACHE.get(term)
+  if pat is None:
+    pat = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)")
+    _REGEX_CACHE[term] = pat
+  return bool(pat.search(norm_text))
 
 
 def deterministic_hash(text: str) -> str:
@@ -200,9 +282,12 @@ def get_direct_article_url(url_str: str) -> str:
     clean_path = (parsed.path or "").rstrip("/")
     if not clean_path or len(clean_path) < 4:
       return ""
+    lower_path = clean_path.lower() + "/"
     if clean_path.lower() in GENERIC_PATHS:
       return ""
-    return trimmed
+    if any(seg in lower_path for seg in EXCLUDED_URL_SEGMENTS):
+      return ""
+    return canonicalize_url(trimmed)
   except Exception:
     return ""
 
@@ -227,73 +312,105 @@ def canonicalize_url(url_str: str) -> str:
     return url_str.strip().lower()
 
 
-def resolve_source_from_url(url_str: str, fallback: str = "") -> str:
+def extract_host(url_str: str) -> str:
   try:
     host = urlparse(url_str).netloc.lower()
-    if host.startswith("www."):
-      host = host[4:]
-    if host in DOMAIN_MAP:
-      return DOMAIN_MAP[host]
-    return fallback or "Medio Regional"
+    return host[4:] if host.startswith("www.") else host
   except Exception:
-    return fallback or "Medio Regional"
+    return ""
 
 
-def is_rn_or_nq_news(norm_text: str, source_name: str) -> bool:
-  for other in EXCLUDED_OTHER_PROVINCES:
-    if other in norm_text:
-      return False
-  if any(term in norm_text for term in RN_NQ_TERRITORY_TERMS):
+def resolve_source_from_url(url_str: str, fallback: str = "") -> str:
+  host = extract_host(url_str)
+  if host in DOMAIN_MAP:
+    return DOMAIN_MAP[host]
+  return fallback or "Medio Regional"
+
+
+def is_local_rn_nq_source(url_str: str, source_name: str) -> bool:
+  host = extract_host(url_str)
+  if host in LOCAL_RN_NQ_DOMAINS:
     return True
+  return (source_name or "") in LOCAL_RN_NQ_SOURCE_NAMES
+
+
+def is_rn_or_nq_news(norm_title: str, norm_lead: str, source_name: str, url_str: str = "") -> bool:
+  rn_in_title = any(has_word_term(norm_title, t) for t in RN_NQ_TERRITORY_TERMS)
+  if rn_in_title:
+    return True
+
+  other_in_title = any(has_word_term(norm_title, p) for p in EXCLUDED_OTHER_PROVINCES)
+  if other_in_title:
+    return False
+
+  rn_in_lead = any(has_word_term(norm_lead, t) for t in RN_NQ_TERRITORY_TERMS)
+  if rn_in_lead:
+    return True
+
+  other_in_lead = any(has_word_term(norm_lead, p) for p in EXCLUDED_OTHER_PROVINCES)
+  if other_in_lead:
+    return False
+
+  # Si proviene de un diario estrictamente local de RN/NQ y no trata sobre otra provincia, es nota regional
+  if is_local_rn_nq_source(url_str, source_name):
+    return True
+
   norm_source = normalize_text(source_name or "")
-  return any(term in norm_source for term in RN_NQ_TERRITORY_TERMS)
+  return any(has_word_term(norm_source, t) for t in RN_NQ_TERRITORY_TERMS)
 
 
-WORD_BOUNDARY_TERMS = {
-    "ate", "esi", "trans", "rigi", "unco", "fuco", "unter", "adunc", "lgbti",
-}
+PREFIX_TERMS = {"extractiv", "feminism", "hacina", "trabajador", "despido", "alquiler", "mineria", "minero", "minera"}
 
 
 def has_term(norm_text: str, term: str) -> bool:
-  if term in WORD_BOUNDARY_TERMS:
-    return bool(re.search(rf"\b{re.escape(term)}\b", norm_text))
-  return term in norm_text
+  if term in PREFIX_TERMS:
+    return bool(re.search(rf"(?<!\w){re.escape(term)}", norm_text))
+  return has_word_term(norm_text, term)
 
 
-def matches_category_strictly(title: str, desc: str, source_name: str, category: str) -> bool:
-  norm_text = normalize_text(f"{title} {desc}")
+def matches_category_strictly(title: str, desc: str, source_name: str, category: str, url_str: str = "") -> bool:
+  norm_title = normalize_text(title)
+  norm_lead = normalize_text((desc or "")[:LEAD_CHAR_LIMIT])
+  norm_text = f"{norm_title} {norm_lead}".strip()
+
   for bad_word in GLOBAL_EXCLUSIONS:
-    if bad_word in norm_text:
+    if has_word_term(norm_text, bad_word):
       return False
-  if not is_rn_or_nq_news(norm_text, source_name):
+
+  if not is_rn_or_nq_news(norm_title, norm_lead, source_name, url_str):
     return False
 
   if category == "Extractivismo y Minería":
     core_resource = [
-        "extractiv", "mineria", "minero", "minera", "fracking", "hidrocarburo",
-        "petroleo", "petrolera", "litio", "uranio", "oleoducto", "vaca muerta",
-        "golfo san matias", "megamineria", "calcatreu", "represa", "gasoducto",
+        "extractiv", "mineria", "minero", "minera", "fracking", "hidrocarburo", "hidrocarburos",
+        "petroleo", "petrolera", "petrolero", "litio", "uranio", "oleoducto", "vaca muerta",
+        "golfo san matias", "megamineria", "calcatreu", "represa", "gasoducto", "gnl", "lng",
     ]
     social_impact = [
         "agua", "comunidad", "ambiental", "socioambiental", "contaminacion", "derrame",
         "territorio", "audiencia", "asamblea", "vecinos", "rechazo", "impacto",
         "explotacion", "pasivo", "recurso", "inversion", "aprobacion", "proyecto", "sismo",
+        "exportacion", "regalias", "produccion",
     ]
-    return any(has_term(norm_text, w) for w in core_resource) and any(has_term(norm_text, w) for w in social_impact)
+    return any(has_term(norm_title, w) for w in core_resource) and any(has_term(norm_text, w) for w in social_impact)
 
   if category == "Desigualdades Socio-Territoriales":
     terms = [
-        "pobreza", "indigencia", "desigualdad", "alquiler", "vivienda", "habitacional",
-        "barrio popular", "toma de tierra", "asentamiento", "tarifazo", "servicios basicos",
-        "vulnerabilidad", "acceso al agua", "canasta basica", "hacina",
+        "pobreza", "indigencia", "desigualdad", "alquiler", "vivienda", "viviendas", "habitacional",
+        "barrio popular", "barrios populares", "toma de tierra", "toma de tierras", "asentamiento",
+        "tarifazo", "tarifas", "servicios basicos", "vulnerabilidad", "acceso al agua", "agua potable",
+        "canasta basica", "hacina", "loteo", "loteos", "emergencia habitacional", "neuquen habita",
+        "ipvu", "ippv", "desalojo", "desalojos", "comedor comunitario", "comedores", "cloacas",
+        "red de gas", "transporte publico", "boleto estudiantil", "emergencia alimentaria",
     ]
     return any(has_term(norm_text, w) for w in terms)
 
   if category == "Configuraciones y Reformas Laborales":
     terms = [
-        "reforma laboral", "precarizacion", "despido", "sindicato", "gremio",
-        "trabajador", "paritaria", "huelga", "convenio colectivo", "ajuste",
-        "flexibilizacion", "empleo", "salario", "estabilidad laboral", "ate", "unter", "adunc",
+        "reforma laboral", "precarizacion", "despido", "sindicato", "gremio", "gremios",
+        "trabajador", "paritaria", "paritarias", "huelga", "paro docente", "convenio colectivo",
+        "flexibilizacion", "estabilidad laboral", "preventivo de crisis", "conflicto laboral",
+        "reclamo salarial", "desdoblamiento salarial", "ate", "unter", "aten", "adunc", "soyem",
     ]
     return any(has_term(norm_text, w) for w in terms)
 
@@ -304,13 +421,16 @@ def matches_category_strictly(title: str, desc: str, source_name: str, category:
   if category == "Perspectiva de Género":
     terms = [
         "perspectiva de genero", "violencia de genero", "violencia machista", "feminism",
-        "disidencia", "diversidad sexual", "lgbti", "trans", "travesti", "tareas de cuidado",
-        "patriarcado", "femicidio", "aborto", "esi", "paridad de genero", "ni una menos",
+        "disidencia", "diversidad sexual", "lgbti", "lgbtiq", "trans", "travesti", "tareas de cuidado",
+        "patriarcado", "femicidio", "aborto", "esi", "paridad de genero", "ni una menos", "8m",
     ]
     return any(has_term(norm_text, w) for w in terms)
 
   if category == "UNCo (Fiske Menuco / Neuquén)":
-    terms = ["unco", "universidad nacional del comahue", "fadecs", "comahue", "fiske menuco", "adunc", "fuco"]
+    terms = [
+        "unco", "universidad nacional del comahue", "universidad del comahue",
+        "fadecs", "fiske menuco", "adunc", "fuco", "facultad de derecho y ciencias sociales",
+    ]
     return any(has_term(norm_text, w) for w in terms)
 
   return False
@@ -341,8 +461,8 @@ def fetch_rss_items(url: str) -> list[dict]:
   req = urllib.request.Request(
       url,
       headers={
-          "User-Agent": "JIFADECS-2027-NewsBot/1.0 (+https://jornadasinterdisciplinariasfadecs-dialogodesaberes.jifadecs.workers.dev)",
-          "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9",
+          "User-Agent": "Mozilla/5.0 (compatible; JIFADECS-2027-NewsBot/1.0; +https://jornadasinterdisciplinariasfadecs-dialogodesaberes.jifadecs.workers.dev)",
+          "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5",
       },
   )
   try:
@@ -350,7 +470,7 @@ def fetch_rss_items(url: str) -> list[dict]:
       raw_bytes = resp.read(MAX_RSS_BYTES + 1)
       if len(raw_bytes) > MAX_RSS_BYTES:
         raw_bytes = raw_bytes[:MAX_RSS_BYTES]
-    root = ET.fromstring(raw_bytes)
+    root = ET.fromstring(raw_bytes.lstrip())
   except Exception as err:
     print(f"Aviso leyendo RSS {url}: {err}")
     return []
@@ -410,7 +530,7 @@ def build_article(raw_item: dict, tag: str) -> dict | None:
   raw_clean_desc = strip_html(raw_item.get("description", ""))
   real_desc = "" if normalize_text(raw_clean_desc) == normalize_text(clean_title) else raw_clean_desc
 
-  if not matches_category_strictly(clean_title, real_desc, source_name, tag):
+  if not matches_category_strictly(clean_title, real_desc, source_name, tag, direct_link):
     return None
 
   pub_ms, date_label = parse_pub_date(raw_item.get("pubDate", ""))
@@ -433,56 +553,167 @@ def build_article(raw_item: dict, tag: str) -> dict | None:
   }
 
 
+def load_retained_existing_items(now_ms: int) -> list[dict]:
+  if not os.path.exists(OUTPUT_PATH):
+    return []
+  try:
+    with open(OUTPUT_PATH, "r", encoding="utf-8") as f:
+      data = json.load(f)
+  except Exception as err:
+    print(f"Aviso leyendo historial previo {OUTPUT_PATH}: {err}")
+    return []
+
+  raw_items = data.get("items") if isinstance(data, dict) else None
+  if not isinstance(raw_items, list):
+    return []
+
+  retained = []
+  for item in raw_items:
+    if not isinstance(item, dict):
+      continue
+    tag = item.get("tag", "")
+    title = (item.get("title") or "").strip()
+    url = get_direct_article_url(item.get("url", ""))
+    if not tag or tag not in ALL_CATEGORIES or not title or not url:
+      continue
+
+    pub_ms = int(item.get("publishedAtMs") or 0)
+    if pub_ms > 0 and (now_ms - pub_ms) > RETENTION_MS:
+      continue
+
+    source = resolve_source_from_url(url, item.get("source", ""))
+    snippet = (item.get("snippet") or "").strip()
+    if not matches_category_strictly(title, snippet, source, tag, url):
+      continue
+
+    retained.append({
+        "id": item.get("id") or deterministic_hash(f"{tag}-{title}-{canonicalize_url(url)}"),
+        "tag": tag,
+        "title": title,
+        "date": item.get("date") or "Actualidad",
+        "publishedAtMs": pub_ms,
+        "source": source,
+        "url": url,
+        "canonicalUrl": canonicalize_url(url),
+        "snippet": snippet or f"Nota de {source} sobre {tag} en Río Negro y Neuquén.",
+    })
+  return retained
+
+
 def main():
   os.makedirs(os.path.dirname(OUTPUT_PATH), exist_ok=True)
+  now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
   by_axis: dict[str, list[dict]] = {cat: [] for cat in ALL_CATEGORIES}
 
-  # 1. Feeds temáticos de Google News
-  for feed in THEMATIC_FEEDS:
-    tag = feed["tag"]
-    for raw in fetch_rss_items(feed["rss"]):
-      art = build_article(raw, tag)
-      if art:
-        by_axis[tag].append(art)
+  # 0. Cargar noticias previas válidas dentro de la ventana de retención (acumulación incremental)
+  retained_items = load_retained_existing_items(now_ms)
+  for art in retained_items:
+    by_axis[art["tag"]].append(art)
 
-  # 2. Feeds RSS directos de medios regionales de Río Negro y Neuquén
-  for rss_url in REGIONAL_DIRECT_FEEDS:
-    for raw in fetch_rss_items(rss_url):
-      for tag in ALL_CATEGORIES:
-        art = build_article(raw, tag)
+  # 1. Descargar en paralelo todos los feeds directos locales + feeds temáticos
+  feed_jobs: list[tuple[str, str | None]] = [(u, None) for u in REGIONAL_DIRECT_FEEDS]
+  feed_jobs.extend((f["rss"], f["tag"]) for f in THEMATIC_FEEDS)
+
+  with ThreadPoolExecutor(max_workers=8) as pool:
+    fetched_lists = list(pool.map(lambda job: fetch_rss_items(job[0]), feed_jobs))
+
+  # Priorizar ejes más específicos antes que los más amplios al clasificar notas de feeds directos
+  classification_order = [
+      "UNCo (Fiske Menuco / Neuquén)",
+      "Políticas de Inversión (RIGI / Súper RIGI)",
+      "Perspectiva de Género",
+      "Desigualdades Socio-Territoriales",
+      "Extractivismo y Minería",
+      "Configuraciones y Reformas Laborales",
+  ]
+
+  for (_, forced_tag), raw_items in zip(feed_jobs, fetched_lists):
+    if forced_tag:
+      for raw in raw_items:
+        art = build_article(raw, forced_tag)
         if art:
-          by_axis[tag].append(art)
-          break
+          by_axis[forced_tag].append(art)
+    else:
+      for raw in raw_items:
+        for tag in classification_order:
+          art = build_article(raw, tag)
+          if art:
+            by_axis[tag].append(art)
+            break
 
-  # Ordenar cronológicamente ANTES de recortar por eje y deduplicar por URL canónica y título
-  seen_urls = set()
-  seen_titles = set()
-  final_items = []
+  # 2. Deduplicar y seleccionar con criterio de diversidad de medios locales (máximo por diario)
+  seen_urls: set[str] = set()
+  seen_titles: set[str] = set()
+  global_source_counts: dict[str, int] = {}
+  final_items: list[dict] = []
 
   for tag in ALL_CATEGORIES:
+    # Deduplicar candidatos dentro del eje priorizando el más reciente y los medios estrictamente locales
+    dedup_axis: list[dict] = []
+    local_seen_urls: set[str] = set()
+    local_seen_titles: set[str] = set()
+
     candidates = sorted(
         by_axis[tag],
-        key=lambda a: (a.get("publishedAtMs", 0), a.get("title", "")),
+        key=lambda a: (
+            a.get("publishedAtMs", 0),
+            1 if is_local_rn_nq_source(a.get("url", ""), a.get("source", "")) else 0,
+            a.get("title", ""),
+        ),
         reverse=True,
     )
-    kept_for_axis = 0
+
     for item in candidates:
-      url_key = item.pop("canonicalUrl", canonicalize_url(item["url"]))
+      url_key = item.get("canonicalUrl") or canonicalize_url(item["url"])
       title_key = deterministic_hash(item["title"])
       if url_key in seen_urls or title_key in seen_titles:
         continue
+      if url_key in local_seen_urls or title_key in local_seen_titles:
+        continue
+      local_seen_urls.add(url_key)
+      local_seen_titles.add(title_key)
+      dedup_axis.append(item)
+
+    axis_selected: list[dict] = []
+    axis_source_counts: dict[str, int] = {}
+
+    def try_add(item: dict, max_per_source_axis: int, max_per_source_global: int) -> bool:
+      src = item.get("source") or "Medio Regional"
+      if axis_source_counts.get(src, 0) >= max_per_source_axis:
+        return False
+      if global_source_counts.get(src, 0) >= max_per_source_global:
+        return False
+      url_key = item.pop("canonicalUrl", canonicalize_url(item["url"]))
+      title_key = deterministic_hash(item["title"])
+      if url_key in seen_urls or title_key in seen_titles:
+        return False
       seen_urls.add(url_key)
       seen_titles.add(title_key)
-      final_items.append(item)
-      kept_for_axis += 1
-      if kept_for_axis >= MAX_PER_AXIS:
+      axis_source_counts[src] = axis_source_counts.get(src, 0) + 1
+      global_source_counts[src] = global_source_counts.get(src, 0) + 1
+      axis_selected.append(item)
+      return True
+
+    # Pasada 1: diversidad estricta (hasta 2 notas por diario en el eje)
+    for item in dedup_axis:
+      if len(axis_selected) >= MAX_PER_AXIS:
         break
+      try_add(item, MAX_PER_SOURCE_PER_AXIS, MAX_PER_SOURCE_GLOBAL)
+
+    # Pasada 2: si el eje quedó con pocas notas (< 5), relajar levemente sin monopolizar
+    if len(axis_selected) < 5:
+      for item in dedup_axis:
+        if len(axis_selected) >= 5:
+          break
+        try_add(item, MAX_PER_SOURCE_PER_AXIS + 1, MAX_PER_SOURCE_GLOBAL + 4)
+
+    final_items.extend(axis_selected)
 
   final_items.sort(key=lambda a: a.get("publishedAtMs", 0), reverse=True)
 
-  # Si por un corte temporal no se obtuvo ninguna nota nueva, conservar archivo previo si existía
+  # Si por un corte temporal no se obtuvo ninguna nota, conservar archivo previo si existía
   if not final_items and os.path.exists(OUTPUT_PATH):
-    print("Aviso: no se obtuvieron notas nuevas en esta corrida; se preserva el archivo previo.")
+    print("Aviso: no se obtuvieron notas en esta corrida; se preserva el archivo previo.")
     return
 
   payload = {
@@ -492,7 +723,13 @@ def main():
   }
   with open(OUTPUT_PATH, "w", encoding="utf-8") as f:
     json.dump(payload, f, ensure_ascii=False)
-  print(f"Guardado {OUTPUT_PATH} con {len(final_items)} noticias filtradas estrictamente.")
+
+  sources_summary = sorted(global_source_counts.items(), key=lambda kv: kv[1], reverse=True)
+  print(
+      f"Guardado {OUTPUT_PATH} con {len(final_items)} noticias "
+      f"(retenidas previas válidas: {len(retained_items)}, medios distintos: {len(global_source_counts)})."
+  )
+  print("Distribución por medio:", ", ".join(f"{s}: {c}" for s, c in sources_summary))
 
 
 if __name__ == "__main__":
