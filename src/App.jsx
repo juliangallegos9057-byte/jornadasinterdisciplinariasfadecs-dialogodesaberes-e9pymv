@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
+import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from 'firebase/auth';
 import { getFirestore, collection, addDoc, query, where, orderBy, limit, onSnapshot, serverTimestamp, doc, getDoc, setDoc, deleteDoc, updateDoc, getDocs, deleteField } from 'firebase/firestore';
 
@@ -14,7 +15,25 @@ const firebaseConfig = {
   measurementId: "G-N9HCXE93CT"
 };
 
+const RECAPTCHA_ENTERPRISE_SITE_KEY =
+  import.meta.env.VITE_RECAPTCHA_SITE_KEY || '6LebdTEuAAAAAPzoszHSf4x-HKznhUCBnONCTHur';
+
 const app = initializeApp(firebaseConfig);
+
+// Firebase App Check con Fraud Defense (reCAPTCHA Enterprise) antes de inicializar Auth/Firestore
+if (typeof window !== 'undefined') {
+  if (import.meta.env.DEV && import.meta.env.VITE_APPCHECK_DEBUG_TOKEN) {
+    self.FIREBASE_APPCHECK_DEBUG_TOKEN =
+      import.meta.env.VITE_APPCHECK_DEBUG_TOKEN === 'true'
+        ? true
+        : import.meta.env.VITE_APPCHECK_DEBUG_TOKEN;
+  }
+  initializeAppCheck(app, {
+    provider: new ReCaptchaEnterpriseProvider(RECAPTCHA_ENTERPRISE_SITE_KEY),
+    isTokenAutoRefreshEnabled: true
+  });
+}
+
 const auth = getAuth(app);
 const db = getFirestore(app);
 const provider = new GoogleAuthProvider();
@@ -663,6 +682,8 @@ const getInitialCachedNews = () => {
 
 const FadecsWorkspace = () => {
   const [user, setUser] = useState(null);
+  const [authTokenReady, setAuthTokenReady] = useState(false);
+  const [tokenDisplayName, setTokenDisplayName] = useState('');
   const [currentView, setCurrentView] = useState('chat-general');
   const [roomsList, setRoomsList] = useState([]);
   const [roomsLoaded, setRoomsLoaded] = useState(false);
@@ -796,12 +817,50 @@ const FadecsWorkspace = () => {
     }
   }, [currentView, isCurrentRoomView, roomsLoaded, hasRoomAccess, isAdmin, user]);
 
-  // 2. Control de Sesion
+  // 2. Control de Sesion (sincroniza claims del JWT para evitar tokens vencidos o desfasados con firestore.rules)
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+    let active = true;
+    const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
+      if (!active) return;
+      if (!currentUser) {
+        setUser(null);
+        setTokenDisplayName('');
+        setAuthTokenReady(false);
+        return;
+      }
+
       setUser(currentUser);
+      setAuthTokenReady(false);
+      try {
+        let tokenResult = await currentUser.getIdTokenResult();
+        if (!tokenResult?.claims?.email_verified) {
+          tokenResult = await currentUser.getIdTokenResult(true);
+        }
+        if (!active) return;
+        const claims = tokenResult?.claims || {};
+        const claimName = typeof claims.name === 'string' && claims.name.length > 0 ? claims.name : '';
+        setTokenDisplayName(claimName);
+        if (claims.email_verified !== true) {
+          console.warn(
+            'Tu sesión de Firebase Auth no tiene email_verified=true en el token JWT; Firestore rechazará las lecturas/escrituras.',
+            { email: claims.email, email_verified: claims.email_verified, provider: claims.firebase?.sign_in_provider }
+          );
+        }
+      } catch (err) {
+        console.error('Error al verificar claims del token de sesión:', err);
+        if (active) {
+          setTokenDisplayName(currentUser.displayName || '');
+        }
+      } finally {
+        if (active) {
+          setAuthTokenReady(true);
+        }
+      }
     });
-    return () => unsubscribe();
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, []);
 
   const login = async () => {
@@ -816,7 +875,7 @@ const FadecsWorkspace = () => {
 
   // 3. Sincronizacion de Salas desde coleccion /salas (sin exponer allowedEmails globales)
   useEffect(() => {
-    if (!user || !userEmailLower) {
+    if (!user || !authTokenReady || !userEmailLower) {
       setRoomsList([]);
       setRoomsLoaded(false);
       return;
@@ -856,22 +915,28 @@ const FadecsWorkspace = () => {
     );
 
     return () => unsubSalas();
-  }, [user, userEmailLower, isAdmin]);
+  }, [user, authTokenReady, userEmailLower, isAdmin]);
 
   // 3B. Configuracion General (Solo Admin) y Backfill idempotente de roomsList -> /salas/{salaId}
   useEffect(() => {
-    if (!user || !isAdmin) return;
-    const unsub = onSnapshot(doc(db, 'config', 'general'), (docSnap) => {
-      if (docSnap.exists()) {
-        const data = docSnap.data();
-        setLastArchiveSyncMs(Number(data.lastArchiveSyncMs) || 0);
+    if (!user || !authTokenReady || !isAdmin) return;
+    const unsub = onSnapshot(
+      doc(db, 'config', 'general'),
+      (docSnap) => {
+        if (docSnap.exists()) {
+          const data = docSnap.data();
+          setLastArchiveSyncMs(Number(data.lastArchiveSyncMs) || 0);
+        }
+      },
+      (err) => {
+        console.error('Error al leer config/general:', err);
       }
-    });
+    );
     return () => unsub();
-  }, [user, isAdmin]);
+  }, [user, authTokenReady, isAdmin]);
 
   useEffect(() => {
-    if (!user || !isAdmin) {
+    if (!user || !authTokenReady || !isAdmin) {
       salasBackfillDoneRef.current = false;
       return;
     }
@@ -979,7 +1044,7 @@ const FadecsWorkspace = () => {
     };
 
     runSalasBackfill();
-  }, [user, isAdmin]);
+  }, [user, authTokenReady, isAdmin]);
 
   // Escucha del ultimo registro 24h (solo para cuentas autorizadas)
   useEffect(() => {
@@ -1365,7 +1430,7 @@ const FadecsWorkspace = () => {
 
   // 7. Sincronizacion de Mensajes optimizada
   useEffect(() => {
-    if (!user) return;
+    if (!user || !authTokenReady) return;
     if (currentView !== 'chat-general' && !currentView.startsWith('sala-')) return;
     if (currentView.startsWith('sala-') && !hasRoomAccess) {
       setMessages([]);
@@ -1378,13 +1443,19 @@ const FadecsWorkspace = () => {
       limit(LIVE_CHAT_LIMIT)
     );
 
-    const unsubChat = onSnapshot(q, (snapshot) => {
-      setMessages(snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() })));
-      setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 100);
-    });
+    const unsubChat = onSnapshot(
+      q,
+      (snapshot) => {
+        setMessages(snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() })));
+        setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 100);
+      },
+      (err) => {
+        console.error('Error al sincronizar mensajes:', err);
+      }
+    );
 
     return () => unsubChat();
-  }, [currentView, user, hasRoomAccess]);
+  }, [currentView, user, authTokenReady, hasRoomAccess]);
 
   useEffect(() => {
     if (roomTab === 'chat') {
@@ -1395,7 +1466,7 @@ const FadecsWorkspace = () => {
   // 8. Enviar, Editar y Borrar Mensajes
   const sendMessage = async (e) => {
     e.preventDefault();
-    if (!hasRoomAccess || !user || !userEmailLower) return;
+    if (!hasRoomAccess || !user || !authTokenReady || !userEmailLower) return;
     const trimmed = newMessage.trim();
     if (!trimmed || trimmed.length > MAX_MSG_LENGTH || isSending) return;
 
@@ -1404,7 +1475,7 @@ const FadecsWorkspace = () => {
     try {
       await addDoc(collection(db, 'salas', currentView, 'mensajes'), {
         text: trimmed,
-        sender: user.displayName || 'Participante',
+        sender: tokenDisplayName || 'Participante',
         email: userEmailLower,
         uid: user.uid,
         createdAt: serverTimestamp()

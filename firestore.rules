@@ -1,0 +1,304 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: config
+// Document ID: general
+// Access: Admin-only read/write (prevents leaking private room rosters/PII)
+// Fields:
+//   - lastArchiveSyncMs: number (optional, >= 0) - epoch ms of last 24h archive sync
+//   - roomsList: list (optional, legacy/transition only, size <= 30)
+//   - roomsCount: number (optional, legacy, 1..30)
+//
+// Collection: archivos_debates
+// Document ID: ultimo_registro
+// Access: Admin-only read/write
+// Fields:
+//   - contentHash: string (required, 1..64 chars)
+//   - updatedAtMs: number (required, >= 0)
+//   - updatedAtFormatted: string (required, 1..64 chars)
+//   - chatGeneralText: string (required, <= 500000 chars)
+//   - salasDebatesText: string (required, <= 500000 chars)
+//
+// Collection: salas
+// Document ID: {salaId} (cannot be 'chat-general')
+// Access: Admin full CRUD; authorized room members read + update docUrl only
+// Fields:
+//   - name: string (optional on legacy docs, 1..100 chars) - display name of room
+//   - allowedEmails: list (optional on legacy docs, <= 100 items, lowercase emails)
+//   - docUrl: string (optional, '' or https://docs.google.com/... or https://drive.google.com/..., <= 500 chars)
+//   - createdAt: timestamp (optional, immutable if set)
+//
+// Subcollection: salas/{salaId}/mensajes
+// Document ID: {mensajeId} (auto-generated)
+// Access: Room members (or any verified user for 'chat-general') read (list capped at 150 for non-admins) & create;
+//         author or admin update (text + edited only) & delete
+// Fields:
+//   - text: string (required, 1..1000 chars)
+//   - sender: string (required, immutable, 1..120 chars, must match auth.token.name or 'Participante')
+//   - email: string (required, immutable, <= 254 chars, must equal lowercase auth.token.email)
+//   - uid: string (required on create, immutable, must equal request.auth.uid; optional on legacy docs for update/delete)
+//   - createdAt: timestamp (required, immutable, must equal request.time on create)
+//   - edited: bool (forbidden on create; required and must equal true on update)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isSignedIn() {
+      return isAuthenticated()
+        && 'email' in request.auth.token
+        && request.auth.token.email is string
+        && request.auth.token.get('email_verified', false) == true;
+    }
+
+    function userEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        userEmail() == 'juliangallegos9057@gmail.com' ||
+        userEmail() == 'jifadecs@gmail.com'
+      );
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return 'uid' in request.resource.data
+        && request.resource.data.uid is string
+        && request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in resource.data)
+        || (
+          'uid' in request.resource.data
+          && request.resource.data.uid == resource.data.uid
+        );
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isAllowedInSala(salaId) {
+      let salaPath = /databases/$(database)/documents/salas/$(salaId);
+      return exists(salaPath)
+        && 'allowedEmails' in get(salaPath).data
+        && get(salaPath).data.allowedEmails is list
+        && userEmail() in get(salaPath).data.allowedEmails;
+    }
+
+    function isRoomMember(salaId) {
+      return isSignedIn() && (
+        salaId == 'chat-general' ||
+        isAdmin() ||
+        isAllowedInSala(salaId)
+      );
+    }
+
+    // Supports immutable uid ownership on new messages and verified email fallback on legacy messages
+    function isMessageAuthor() {
+      return isSignedIn() && (
+        (
+          'uid' in resource.data
+          && resource.data.uid is string
+          && resource.data.uid == request.auth.uid
+        ) || (
+          !('uid' in resource.data)
+          && 'email' in resource.data
+          && resource.data.email is string
+          && resource.data.email.lower() == userEmail()
+        )
+      );
+    }
+
+    // Prevents visual impersonation: sender must match Google token name (or 'Participante' if unset)
+    function isValidSenderName(sender) {
+      return sender is string
+        && sender.size() > 0
+        && sender.size() <= 120
+        && (
+          (
+            'name' in request.auth.token
+            && request.auth.token.name is string
+            && request.auth.token.name.size() > 0
+            && sender == request.auth.token.name
+          ) || (
+            (
+              !('name' in request.auth.token)
+              || !(request.auth.token.name is string)
+              || request.auth.token.name.size() == 0
+            )
+            && sender == 'Participante'
+          )
+        );
+    }
+
+    function isValidGoogleDocUrl(url) {
+      return url is string && (
+        url == '' || (
+          url.size() <= 500
+          && url.matches('^https://(docs|drive)\\.google\\.com/[^\\s]+$')
+        )
+      );
+    }
+
+    // ===============================================================
+    // Domain Validators (used in both create and update)
+    // ===============================================================
+
+    function isValidConfigGeneral(data) {
+      return hasOnlyAllowedFields(data, ['lastArchiveSyncMs', 'roomsList', 'roomsCount'])
+        && (!('lastArchiveSyncMs' in data) || (data.lastArchiveSyncMs is number && data.lastArchiveSyncMs >= 0))
+        && (!('roomsList' in data) || (data.roomsList is list && data.roomsList.size() <= 30))
+        && (!('roomsCount' in data) || (data.roomsCount is number && data.roomsCount >= 1 && data.roomsCount <= 30));
+    }
+
+    function isValidArchiveDoc(data) {
+      return hasOnlyAllowedFields(data, ['contentHash', 'updatedAtMs', 'updatedAtFormatted', 'chatGeneralText', 'salasDebatesText'])
+        && hasRequiredFields(data, ['contentHash', 'updatedAtMs', 'updatedAtFormatted', 'chatGeneralText', 'salasDebatesText'])
+        && data.contentHash is string && data.contentHash.size() > 0 && data.contentHash.size() <= 64
+        && data.updatedAtMs is number && data.updatedAtMs >= 0
+        && data.updatedAtFormatted is string && data.updatedAtFormatted.size() > 0 && data.updatedAtFormatted.size() <= 64
+        && data.chatGeneralText is string && data.chatGeneralText.size() <= 500000
+        && data.salasDebatesText is string && data.salasDebatesText.size() <= 500000;
+    }
+
+    function isValidSala(data) {
+      return hasOnlyAllowedFields(data, ['name', 'allowedEmails', 'docUrl', 'createdAt'])
+        && (!('name' in data) || (data.name is string && data.name.size() > 0 && data.name.size() <= 100))
+        && (!('allowedEmails' in data) || (data.allowedEmails is list && data.allowedEmails.size() <= 100))
+        && (!('docUrl' in data) || isValidGoogleDocUrl(data.docUrl))
+        && (!('createdAt' in data) || data.createdAt is timestamp);
+    }
+
+    function isValidMessageCreate(data) {
+      return hasOnlyAllowedFields(data, ['text', 'sender', 'email', 'uid', 'createdAt'])
+        && hasRequiredFields(data, ['text', 'sender', 'email', 'uid', 'createdAt'])
+        && uidUnchanged()
+        && data.email is string
+        && data.email.size() <= 254
+        && data.email == userEmail()
+        && isValidSenderName(data.sender)
+        && data.text is string
+        && data.text.size() > 0
+        && data.text.size() <= 1000
+        && data.createdAt == request.time;
+    }
+
+    function isValidMessageUpdate(data) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text', 'edited'])
+        && areImmutableFieldsUnchanged(['uid', 'email', 'sender', 'createdAt'])
+        && uidNotModified()
+        && hasRequiredFields(data, ['text', 'sender', 'email', 'createdAt', 'edited'])
+        && data.text is string
+        && data.text.size() > 0
+        && data.text.size() <= 1000
+        && data.edited is bool
+        && data.edited == true;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Regla 1: Configuración global (Solo Admin; evita fuga de PII/allowedEmails)
+    match /config/general {
+      allow read: if isAdmin();
+      allow create, update: if isAdmin() && isValidConfigGeneral(request.resource.data);
+      allow delete: if false;
+    }
+
+    // Regla 2: Registro automatizado de debates cada 24h (Solo Admin)
+    match /archivos_debates/{docId} {
+      allow read: if isAdmin();
+      allow create, update: if isAdmin()
+        && docId == 'ultimo_registro'
+        && isValidArchiveDoc(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    // Regla 3 y 4: Salas de monografía
+    // - allow read usa resource.data directamente para habilitar queries seguras
+    //   where('allowedEmails', 'array-contains', userEmail) sin exponer otras salas.
+    // - Miembros autorizados solo pueden actualizar docUrl con enlaces válidos de Google.
+    match /salas/{salaId} {
+      allow get: if isAdmin() || (
+        isSignedIn()
+        && 'allowedEmails' in resource.data
+        && resource.data.allowedEmails is list
+        && userEmail() in resource.data.allowedEmails
+      );
+
+      allow list: if isAdmin() || (
+        isSignedIn()
+        && userEmail() in resource.data.allowedEmails
+      );
+
+      allow create: if isAdmin()
+        && salaId != 'chat-general'
+        && isValidSala(request.resource.data);
+
+      allow update: if salaId != 'chat-general'
+        && isValidSala(request.resource.data)
+        && (
+          isAdmin() || (
+            isSignedIn()
+            && 'allowedEmails' in resource.data
+            && resource.data.allowedEmails is list
+            && userEmail() in resource.data.allowedEmails
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['docUrl'])
+          )
+        );
+
+      allow delete: if isAdmin() && salaId != 'chat-general';
+
+      // Regla 5: Mensajes (esquema estricto sin contentHash + protección anti-spoofing y anti-DoS)
+      match /mensajes/{mensajeId} {
+        allow get: if isRoomMember(salaId);
+
+        allow list: if isRoomMember(salaId)
+          && (isAdmin() || (request.query.limit != null && request.query.limit <= 150));
+
+        allow create: if isRoomMember(salaId)
+          && isValidMessageCreate(request.resource.data);
+
+        allow update: if isRoomMember(salaId)
+          && (isMessageAuthor() || isAdmin())
+          && isValidMessageUpdate(request.resource.data);
+
+        allow delete: if isRoomMember(salaId)
+          && (isMessageAuthor() || isAdmin());
+      }
+    }
+
+    // Default deny explícito para cualquier otra ruta
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
