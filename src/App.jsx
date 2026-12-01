@@ -317,6 +317,32 @@ const isRnOrNqNews = (normText, sourceName) => {
   return rnNqTerritoryTerms.some(term => normSource.includes(term));
 };
 
+const WORD_BOUNDARY_NEWS_TERMS = new Set([
+  'ate', 'esi', 'trans', 'rigi', 'unco', 'fuco', 'unter', 'adunc', 'lgbti'
+]);
+
+const hasStrictNewsTerm = (normText, term) => {
+  if (WORD_BOUNDARY_NEWS_TERMS.has(term)) {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`\\b${escaped}\\b`).test(normText);
+  }
+  return normText.includes(term);
+};
+
+const canonicalizeArticleUrl = (urlString) => {
+  if (!urlString || typeof urlString !== 'string') return '';
+  try {
+    const parsed = new URL(urlString.trim());
+    const trackingParams = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'fbclid', 'gclid'];
+    trackingParams.forEach((p) => parsed.searchParams.delete(p));
+    parsed.hash = '';
+    const cleanPath = (parsed.pathname || '').replace(/\/+$/, '');
+    return `${parsed.protocol}//${parsed.hostname.toLowerCase()}${cleanPath}${parsed.search}`;
+  } catch {
+    return urlString.trim().toLowerCase();
+  }
+};
+
 const matchesCategoryStrictly = (realTitle, realDesc, sourceName, category) => {
   const normText = normalizeText(`${realTitle} ${realDesc}`);
 
@@ -339,7 +365,7 @@ const matchesCategoryStrictly = (realTitle, realDesc, sourceName, category) => {
       'territorio', 'audiencia', 'asamblea', 'vecinos', 'rechazo', 'impacto',
       'explotacion', 'pasivo', 'recurso', 'inversion', 'aprobacion', 'proyecto', 'sismo'
     ];
-    return coreResource.some(w => normText.includes(w)) && socialImpact.some(w => normText.includes(w));
+    return coreResource.some(w => hasStrictNewsTerm(normText, w)) && socialImpact.some(w => hasStrictNewsTerm(normText, w));
   }
 
   if (category === 'Desigualdades Socio-Territoriales') {
@@ -348,7 +374,7 @@ const matchesCategoryStrictly = (realTitle, realDesc, sourceName, category) => {
       'barrio popular', 'toma de tierra', 'asentamiento', 'tarifazo', 'servicios basicos',
       'vulnerabilidad', 'acceso al agua', 'canasta basica', 'hacina'
     ];
-    return inequalityTerms.some(w => normText.includes(w));
+    return inequalityTerms.some(w => hasStrictNewsTerm(normText, w));
   }
 
   if (category === 'Configuraciones y Reformas Laborales') {
@@ -357,12 +383,12 @@ const matchesCategoryStrictly = (realTitle, realDesc, sourceName, category) => {
       'trabajador', 'paritaria', 'huelga', 'convenio colectivo', 'ajuste',
       'flexibilizacion', 'empleo', 'salario', 'estabilidad laboral', 'ate', 'unter', 'adunc'
     ];
-    return laborTerms.some(w => normText.includes(w));
+    return laborTerms.some(w => hasStrictNewsTerm(normText, w));
   }
 
   if (category === 'Políticas de Inversión (RIGI / Súper RIGI)') {
     const rigiTerms = ['rigi', 'super rigi', 'regimen de incentivo', 'grandes inversiones', 'adhesion al rigi'];
-    return rigiTerms.some(w => normText.includes(w));
+    return rigiTerms.some(w => hasStrictNewsTerm(normText, w));
   }
 
   if (category === 'Perspectiva de Género') {
@@ -371,12 +397,12 @@ const matchesCategoryStrictly = (realTitle, realDesc, sourceName, category) => {
       'disidencia', 'diversidad sexual', 'lgbti', 'trans', 'travesti', 'tareas de cuidado',
       'patriarcado', 'femicidio', 'aborto', 'esi', 'paridad de genero', 'ni una menos'
     ];
-    return genderTerms.some(w => normText.includes(w));
+    return genderTerms.some(w => hasStrictNewsTerm(normText, w));
   }
 
   if (category === 'UNCo (Fiske Menuco / Neuquén)') {
     const uncoTerms = ['unco', 'universidad nacional del comahue', 'fadecs', 'comahue', 'fiske menuco', 'adunc', 'fuco'];
-    return uncoTerms.some(w => normText.includes(w));
+    return uncoTerms.some(w => hasStrictNewsTerm(normText, w));
   }
 
   return false;
@@ -659,6 +685,15 @@ const thematicFeeds = [
   }
 ];
 
+// RSS directos verificados de medios regionales (servidos via endpoint propio /api/rss en Cloudflare Worker)
+const regionalDirectFeeds = [
+  'https://www.rionegro.com.ar/feed/',
+  'https://www.adnrionegro.com.ar/feed/',
+  'https://agencia.farco.org.ar/feed/'
+];
+
+const NEWS_AXIS_TAGS = thematicFeeds.map((f) => f.tag);
+
 const DEFAULT_ROOMS = [
   { id: 'sala-1', name: 'Monografía 1', allowedEmails: [] },
   { id: 'sala-2', name: 'Monografía 2', allowedEmails: [] },
@@ -713,19 +748,29 @@ const FadecsWorkspace = () => {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [roomTab, setRoomTab] = useState('doc');
   const [newsList, setNewsList] = useState(getInitialCachedNews);
+  const [newsUpdatedAt, setNewsUpdatedAt] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('Todas');
   const [loadingNews, setLoadingNews] = useState(false);
   const [selectedPeriod, setSelectedPeriod] = useState('Todos');
 
-  // Estados de carga bajo demanda para los 3 CSV procesados de InfoLEG
+  // Estados de carga bajo demanda para los 3 CSV procesados de InfoLEG y ultimas actualizaciones del gobierno actual
   const [selectedGazetteAxis, setSelectedGazetteAxis] = useState('Todas');
   const [gazetteSearch, setGazetteSearch] = useState('');
+  const [gazetteSortMode, setGazetteSortMode] = useState('milestones');
   const [infolegExtraNorms, setInfolegExtraNorms] = useState([]);
   const [infolegLoaded, setInfolegLoaded] = useState(false);
   const [loadingInfoleg, setLoadingInfoleg] = useState(false);
   const [infolegRelations, setInfolegRelations] = useState(null);
   const [loadingRelations, setLoadingRelations] = useState(false);
   const [expandedNormId, setExpandedNormId] = useState(null);
+
+  const [infolegLatestItems, setInfolegLatestItems] = useState([]);
+  const [infolegLatestMeta, setInfolegLatestMeta] = useState({ updatedAt: '', countsByType: {}, total: 0 });
+  const [infolegLatestLoaded, setInfolegLatestLoaded] = useState(false);
+  const [loadingInfolegLatest, setLoadingInfolegLatest] = useState(false);
+  const [isLatestNormsOpen, setIsLatestNormsOpen] = useState(false);
+  const [latestNormTypeFilter, setLatestNormTypeFilter] = useState('Todas');
+  const [latestNormWindowDays, setLatestNormWindowDays] = useState(0);
 
   const chatEndRef = useRef(null);
   const archiveRunningRef = useRef(false);
@@ -734,6 +779,53 @@ const FadecsWorkspace = () => {
 
   const userEmailLower = user?.email ? user.email.toLowerCase().trim() : '';
   const isAdmin = ADMIN_EMAILS.includes(userEmailLower);
+
+  // Descarga automatica del JSON liviano /data/infoleg-ultimas.json al abrir Boletin Oficial / DNU
+  const loadInfolegLatest = async () => {
+    if (infolegLatestLoaded || loadingInfolegLatest) return;
+    setLoadingInfolegLatest(true);
+    try {
+      const res = await fetch('/data/infoleg-ultimas.json');
+      if (res.ok) {
+        const data = await res.json();
+        const items = Array.isArray(data?.items) ? data.items : [];
+        const mapped = items.map((n) => ({
+          id: `latest-${n.id_norma}`,
+          rawId: String(n.id_norma || ''),
+          period: n.period || 'Javier Milei (2023-Presente)',
+          normType: `${n.tipo_norma || 'Norma'} ${n.numero_norma || ''}`.trim(),
+          categoryType: n.categoria_norma || 'Otra norma',
+          organismo: n.organismo || n.titulo_sumario || '',
+          title: n.titulo_resumido || n.titulo_sumario || 'Norma Nacional',
+          date: n.fecha_boletin || n.fecha_sancion || 'S/F',
+          sortDate: n.fecha_orden || n.fecha_boletin || n.fecha_sancion || '',
+          axis: n.axis || 'Todas',
+          summary: n.texto_resumido || n.titulo_sumario || 'Sin resumen disponible.',
+          url: n.texto_actualizado || n.texto_original || 'https://www.argentina.gob.ar/normativa',
+          boUrl: n.texto_original || 'https://www.boletinoficial.gob.ar/seccion/primera',
+          modificaCount: Number(n.modifica_a) || 0,
+          modificadaPorCount: Number(n.modificada_por) || 0
+        }));
+        setInfolegLatestItems(mapped);
+        setInfolegLatestMeta({
+          updatedAt: data?.updatedAt || '',
+          countsByType: data?.countsByType || {},
+          total: mapped.length
+        });
+      }
+      setInfolegLatestLoaded(true);
+    } catch (err) {
+      console.error('Error al cargar últimas actualizaciones de InfoLEG:', err);
+    } finally {
+      setLoadingInfolegLatest(false);
+    }
+  };
+
+  useEffect(() => {
+    if (currentView === 'boletin-oficial') {
+      loadInfolegLatest();
+    }
+  }, [currentView]);
 
   // Descarga /data/infoleg-busqueda.json SOLO cuando el usuario interactua con el buscador o boton
   const loadInfolegOnDemand = async () => {
@@ -750,7 +842,8 @@ const FadecsWorkspace = () => {
             period: n.period || 'Otros Períodos',
             normType: `${n.tipo_norma || 'Norma'} ${n.numero_norma || ''}`.trim(),
             title: n.titulo_resumido || n.titulo_sumario || 'Norma Nacional',
-            date: n.fecha_sancion || 'S/F',
+            date: n.fecha_boletin || n.fecha_sancion || 'S/F',
+            sortDate: n.fecha_boletin || n.fecha_sancion || '',
             axis: n.axis || 'Todas',
             summary: n.texto_resumido || n.titulo_sumario || 'Sin resumen disponible.',
             url: n.texto_actualizado || n.texto_original || 'https://www.argentina.gob.ar/normativa',
@@ -1293,111 +1386,197 @@ const FadecsWorkspace = () => {
     }
   };
 
-  // 5. Busqueda de noticias con cache persistente en localStorage, control de concurrencia y timeout de 8s
+  // 5. Busqueda de noticias (stale-while-revalidate + JSON pre-filtrado + endpoint propio /api/rss en Cloudflare Worker)
   const fetchLiveNews = async (forceRefresh = false) => {
     if (rssFetchingRef.current) return;
 
     const now = Date.now();
-    if (!forceRefresh) {
-      try {
-        const rawCache = localStorage.getItem(NEWS_STORAGE_KEY);
-        if (rawCache) {
-          const parsedCache = JSON.parse(rawCache);
-          if (
-            parsedCache &&
-            Number(parsedCache.timestamp) > 0 &&
-            now - Number(parsedCache.timestamp) < NEWS_CACHE_TTL_MS &&
-            Array.isArray(parsedCache.items) &&
-            parsedCache.items.length > 0
-          ) {
-            setNewsList(parsedCache.items);
-            return;
+    let cacheFresh = false;
+    try {
+      const rawCache = localStorage.getItem(NEWS_STORAGE_KEY);
+      if (rawCache) {
+        const parsedCache = JSON.parse(rawCache);
+        if (parsedCache && Array.isArray(parsedCache.items) && parsedCache.items.length > 0) {
+          setNewsList(parsedCache.items);
+          if (parsedCache.updatedAt) setNewsUpdatedAt(parsedCache.updatedAt);
+          if (!forceRefresh && Number(parsedCache.timestamp) > 0 && now - Number(parsedCache.timestamp) < NEWS_CACHE_TTL_MS) {
+            cacheFresh = true;
           }
         }
-      } catch {
-        // Si falla la lectura de localStorage, continuar con fetch normal
       }
+    } catch {
+      // Si falla la lectura de localStorage, continuar con fetch normal
     }
+
+    if (cacheFresh && !forceRefresh) return;
 
     rssFetchingRef.current = true;
     setLoadingNews(true);
 
+    const parseRawFeedItem = (item, tag) => {
+      const candidateUrl = extractRealUrlFromHtml(item.description, item.link);
+      const directLink = getDirectArticleUrl(candidateUrl);
+      if (!directLink) return null;
+
+      const rawTitle = typeof item.title === 'string' ? item.title.trim() : '';
+      if (!rawTitle) return null;
+
+      const titleParts = rawTitle.split(' - ');
+      const cleanTitle = titleParts.length > 1 ? titleParts.slice(0, -1).join(' - ').trim() : rawTitle;
+      const extractedSource = titleParts.length > 1 ? titleParts[titleParts.length - 1].trim() : (item.author || '');
+      const sourceName = resolveSourceFromUrl(directLink, extractedSource);
+
+      const rawCleanDesc = stripHtml(item.description || '');
+      const realDesc = normalizeText(rawCleanDesc) === normalizeText(cleanTitle) ? '' : rawCleanDesc;
+
+      if (!matchesCategoryStrictly(cleanTitle, realDesc, sourceName, tag)) {
+        return null;
+      }
+
+      const parsedMs = item.pubDate ? Date.parse(item.pubDate) : 0;
+      const publishedAtMs = Number.isFinite(parsedMs) && parsedMs > 0 ? parsedMs : 0;
+      const displaySnippet = realDesc.length > 30
+        ? realDesc.slice(0, 165) + '...'
+        : `Nota de ${sourceName} sobre ${tag} en Río Negro y Neuquén.`;
+
+      return {
+        id: createDeterministicHash(`${tag}-${cleanTitle}-${canonicalizeArticleUrl(directLink)}`),
+        tag,
+        title: cleanTitle,
+        date: publishedAtMs > 0
+          ? new Date(publishedAtMs).toLocaleDateString('es-AR', { day: 'numeric', month: 'short', year: 'numeric' })
+          : 'Actualidad',
+        publishedAtMs,
+        source: sourceName,
+        url: directLink,
+        snippet: displaySnippet
+      };
+    };
+
+    const fetchViaWorkerRss = async (rssUrl) => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      try {
+        const refreshParam = forceRefresh ? '&refresh=1' : '';
+        const apiUrl = `/api/rss?url=${encodeURIComponent(rssUrl)}${refreshParam}`;
+        const res = await fetch(apiUrl, { signal: controller.signal });
+        clearTimeout(timeoutId);
+        if (!res.ok) return [];
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) return [];
+        const data = await res.json();
+        return Array.isArray(data?.items) ? data.items : [];
+      } catch {
+        clearTimeout(timeoutId);
+        return [];
+      }
+    };
+
     try {
-      const promises = thematicFeeds.map(async (feed) => {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 8000);
-
+      // A. Cargar JSON pre-filtrado generado por GitHub Actions (carga instantanea y sin limites externos)
+      const staticPromise = (async () => {
         try {
-          const apiUrl = `https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(feed.rss)}`;
-          const res = await fetch(apiUrl, { signal: controller.signal });
-          clearTimeout(timeoutId);
-
-          if (!res.ok) return [];
+          const res = await fetch('/data/noticias-actualizadas.json', { cache: forceRefresh ? 'no-cache' : 'default' });
+          if (!res.ok) return { items: [], updatedAt: '' };
           const data = await res.json();
-          if (!data.items || !Array.isArray(data.items)) return [];
-
-          const parsedArticles = [];
-          for (const item of data.items) {
-            const candidateUrl = extractRealUrlFromHtml(item.description, item.link);
-            const directLink = getDirectArticleUrl(candidateUrl);
-            if (!directLink) continue;
-
-            const rawTitle = typeof item.title === 'string' ? item.title.trim() : '';
-            if (!rawTitle) continue;
-
-            const titleParts = rawTitle.split(' - ');
-            const cleanTitle = titleParts.length > 1 ? titleParts.slice(0, -1).join(' - ').trim() : rawTitle;
-            const extractedSource = titleParts.length > 1 ? titleParts[titleParts.length - 1].trim() : (item.author || '');
-            const sourceName = resolveSourceFromUrl(directLink, extractedSource);
-
-            const rawCleanDesc = stripHtml(item.description || '');
-            const realDesc = normalizeText(rawCleanDesc) === normalizeText(cleanTitle) ? '' : rawCleanDesc;
-
-            if (!matchesCategoryStrictly(cleanTitle, realDesc, sourceName, feed.tag)) {
-              continue;
-            }
-
-            const displaySnippet = realDesc.length > 30
-              ? realDesc.slice(0, 165) + '...'
-              : `Nota de ${sourceName} sobre ${feed.tag} en Río Negro y Neuquén.`;
-
-            parsedArticles.push({
-              id: createDeterministicHash(`${feed.tag}-${cleanTitle}-${directLink}`),
-              tag: feed.tag,
-              title: cleanTitle,
-              date: item.pubDate ? new Date(item.pubDate).toLocaleDateString('es-AR', { day: 'numeric', month: 'short', year: 'numeric' }) : 'Actualidad',
-              source: sourceName,
-              url: directLink,
-              snippet: displaySnippet
-            });
-
-            if (parsedArticles.length >= 3) break;
-          }
-          return parsedArticles;
+          const items = Array.isArray(data?.items) ? data.items : [];
+          return { items, updatedAt: data?.updatedAt || '' };
         } catch {
-          clearTimeout(timeoutId);
-          return [];
+          return { items: [], updatedAt: '' };
         }
+      })();
+
+      // B. Consultar feeds tematicos y RSS directos regionales via endpoint propio /api/rss (cache 20 min en Cloudflare)
+      const thematicPromises = thematicFeeds.map(async (feed) => {
+        const rawItems = await fetchViaWorkerRss(feed.rss);
+        const matched = [];
+        for (const item of rawItems) {
+          const parsed = parseRawFeedItem(item, feed.tag);
+          if (parsed) matched.push(parsed);
+        }
+        return matched;
       });
 
-      const results = await Promise.all(promises);
-      const combinedLive = results.flat();
+      const directPromises = regionalDirectFeeds.map(async (rssUrl) => {
+        const rawItems = await fetchViaWorkerRss(rssUrl);
+        const matched = [];
+        for (const item of rawItems) {
+          for (const tag of NEWS_AXIS_TAGS) {
+            const parsed = parseRawFeedItem(item, tag);
+            if (parsed) {
+              matched.push(parsed);
+              break;
+            }
+          }
+        }
+        return matched;
+      });
 
-      const seenHashes = new Set();
-      const mergedList = [];
+      const [staticRes, thematicResults, directResults] = await Promise.all([
+        staticPromise,
+        Promise.all(thematicPromises),
+        Promise.all(directPromises)
+      ]);
 
-      for (const item of [...combinedLive, ...fallbackNews]) {
-        const key = createDeterministicHash(item.title);
-        if (!seenHashes.has(key)) {
-          seenHashes.add(key);
-          mergedList.push(item);
+      // Agrupar por eje, ordenar cronologicamente ANTES de recortar a top 5 por eje
+      const byAxis = new Map(NEWS_AXIS_TAGS.map((tag) => [tag, []]));
+      const allLiveCandidates = [
+        ...directResults.flat(),
+        ...thematicResults.flat(),
+        ...staticRes.items
+      ];
+
+      for (const item of allLiveCandidates) {
+        if (!item?.url || !item?.title || !item?.tag) continue;
+        if (!matchesCategoryStrictly(item.title, item.snippet || '', item.source || '', item.tag)) continue;
+        if (!byAxis.has(item.tag)) byAxis.set(item.tag, []);
+        byAxis.get(item.tag).push({
+          ...item,
+          publishedAtMs: Number(item.publishedAtMs) || 0
+        });
+      }
+
+      const seenUrls = new Set();
+      const seenTitleHashes = new Set();
+      const freshSelected = [];
+
+      for (const tag of NEWS_AXIS_TAGS) {
+        const sortedAxis = (byAxis.get(tag) || []).sort(
+          (a, b) => (b.publishedAtMs || 0) - (a.publishedAtMs || 0)
+        );
+        let axisCount = 0;
+        for (const item of sortedAxis) {
+          const urlKey = canonicalizeArticleUrl(item.url);
+          const titleKey = createDeterministicHash(item.title);
+          if (seenUrls.has(urlKey) || seenTitleHashes.has(titleKey)) continue;
+          seenUrls.add(urlKey);
+          seenTitleHashes.add(titleKey);
+          freshSelected.push(item);
+          axisCount += 1;
+          if (axisCount >= 5) break;
         }
       }
 
+      freshSelected.sort((a, b) => (b.publishedAtMs || 0) - (a.publishedAtMs || 0));
+
+      const mergedList = [...freshSelected];
+      for (const fb of fallbackNews) {
+        const urlKey = canonicalizeArticleUrl(fb.url);
+        const titleKey = createDeterministicHash(fb.title);
+        if (!seenUrls.has(urlKey) && !seenTitleHashes.has(titleKey)) {
+          seenUrls.add(urlKey);
+          seenTitleHashes.add(titleKey);
+          mergedList.push({ ...fb, publishedAtMs: 0, isFallback: true });
+        }
+      }
+
+      const updatedIso = new Date().toISOString();
       setNewsList(mergedList);
+      setNewsUpdatedAt(staticRes.updatedAt && freshSelected.length === staticRes.items.length ? staticRes.updatedAt : updatedIso);
       try {
         localStorage.setItem(NEWS_STORAGE_KEY, JSON.stringify({
           timestamp: Date.now(),
+          updatedAt: updatedIso,
           items: mergedList
         }));
       } catch {
@@ -1566,9 +1745,42 @@ const FadecsWorkspace = () => {
     'Javier Milei (2023-Presente)'
   ];
 
-  const combinedGazetteNorms = infolegLoaded
-    ? [...officialGazetteNorms, ...infolegExtraNorms]
-    : officialGazetteNorms;
+  const normalizeNormKey = (normType) =>
+    normalizeText(String(normType || '')).replace(/\./g, '').replace(/\s+/g, ' ').trim();
+
+  const combinedGazetteNorms = (() => {
+    const baseList = officialGazetteNorms.map((item) => ({ ...item, isMilestone: true }));
+    if (!infolegLoaded) return baseList;
+    const seenKeys = new Set(baseList.map((n) => normalizeNormKey(n.normType)));
+    const dedupedExtra = infolegExtraNorms.filter((n) => {
+      const k = normalizeNormKey(n.normType);
+      if (!k || seenKeys.has(k)) return false;
+      seenKeys.add(k);
+      return true;
+    });
+    const merged = [...baseList, ...dedupedExtra];
+    if (gazetteSortMode === 'recent') {
+      return merged.sort((a, b) => String(b.sortDate || '').localeCompare(String(a.sortDate || '')));
+    }
+    return merged;
+  })();
+
+  const filteredLatestNorms = infolegLatestItems.filter((item) => {
+    const matchType =
+      latestNormTypeFilter === 'Todas' ||
+      item.categoryType === latestNormTypeFilter;
+    const matchAxis =
+      selectedGazetteAxis === 'Todas' || item.axis === selectedGazetteAxis;
+    let matchWindow = true;
+    if (latestNormWindowDays > 0 && item.sortDate) {
+      const normMs = Date.parse(item.sortDate);
+      if (Number.isFinite(normMs)) {
+        const cutoff = Date.now() - latestNormWindowDays * 24 * 60 * 60 * 1000;
+        matchWindow = normMs >= cutoff;
+      }
+    }
+    return matchType && matchAxis && matchWindow;
+  });
 
   const filteredNorms = combinedGazetteNorms.filter((item) => {
     const matchPeriod = selectedPeriod === 'Todos' || item.period === selectedPeriod;
@@ -1720,7 +1932,14 @@ const FadecsWorkspace = () => {
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-4">
               <div>
                 <h2 className="text-2xl md:text-3xl font-bold text-orange-800">Actualidad Regional y Ejes Metodológicos</h2>
-                <p className="text-xs md:text-sm text-orange-600 mt-1">Río Negro y Neuquén (ciudades y poblados): extractivismo, agua, desigualdades, trabajo, género y UNCo.</p>
+                <p className="text-xs md:text-sm text-orange-600 mt-1">
+                  Río Negro y Neuquén (ciudades y poblados): extractivismo, agua, desigualdades, trabajo, género y UNCo.
+                  {newsUpdatedAt && (
+                    <span className="ml-2 inline-block text-[11px] font-semibold text-orange-700">
+                      • Actualizado: {new Date(newsUpdatedAt).toLocaleString('es-AR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}
+                    </span>
+                  )}
+                </p>
               </div>
               <div className="flex flex-wrap gap-2">
                 <button
@@ -1754,19 +1973,30 @@ const FadecsWorkspace = () => {
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
-              {filteredNews.map(news => (
-                <div key={news.id} className="bg-white p-4 md:p-6 rounded-lg shadow-sm border border-orange-100 hover:shadow-md transition-shadow flex flex-col justify-between">
-                  <div>
-                    <div className="flex items-center justify-between gap-2 mb-2">
-                      <span className="inline-block px-2.5 py-0.5 bg-orange-100 text-orange-800 text-[11px] font-bold rounded-full">{news.tag}</span>
-                      <span className="text-[11px] text-orange-500 font-medium text-right">{news.date} • {news.source}</span>
+              {filteredNews.map(news => {
+                const ageHours = news.publishedAtMs ? (Date.now() - Number(news.publishedAtMs)) / (1000 * 60 * 60) : Infinity;
+                const freshnessBadge = ageHours <= 24 ? 'Hoy' : ageHours <= 72 ? 'Reciente' : '';
+                return (
+                  <div key={news.id} className="bg-white p-4 md:p-6 rounded-lg shadow-sm border border-orange-100 hover:shadow-md transition-shadow flex flex-col justify-between">
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="inline-block px-2.5 py-0.5 bg-orange-100 text-orange-800 text-[11px] font-bold rounded-full">{news.tag}</span>
+                          {freshnessBadge && (
+                            <span className="inline-block px-2 py-0.5 bg-emerald-100 text-emerald-800 text-[10px] font-bold rounded-full">
+                              ✨ {freshnessBadge}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[11px] text-orange-500 font-medium text-right">{news.date} • {news.source}</span>
+                      </div>
+                      <h3 className="text-base md:text-lg font-bold text-orange-900 mb-2 leading-snug">{news.title}</h3>
+                      <p className="text-orange-700 text-xs md:text-sm mb-4 line-clamp-3">{news.snippet}</p>
                     </div>
-                    <h3 className="text-base md:text-lg font-bold text-orange-900 mb-2 leading-snug">{news.title}</h3>
-                    <p className="text-orange-700 text-xs md:text-sm mb-4 line-clamp-3">{news.snippet}</p>
+                    <a href={news.url} target="_blank" rel="noopener noreferrer" className="text-orange-600 font-bold text-xs md:text-sm hover:text-orange-800 self-start">Leer artículo completo →</a>
                   </div>
-                  <a href={news.url} target="_blank" rel="noopener noreferrer" className="text-orange-600 font-bold text-xs md:text-sm hover:text-orange-800 self-start">Leer artículo completo →</a>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
@@ -1810,8 +2040,141 @@ const FadecsWorkspace = () => {
               </div>
             </div>
 
+            {/* APARTADO DESPLEGABLE: ULTIMAS ACTUALIZACIONES OFICIALES (GOBIERNO ACTUAL - INFOLEG) */}
+            <div className="mb-5 bg-white border border-orange-300 rounded-xl shadow-sm overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setIsLatestNormsOpen((prev) => !prev)}
+                className="w-full px-4 py-3 bg-orange-100/80 hover:bg-orange-200/70 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-left"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm md:text-base font-bold text-orange-900">
+                    🔔 Últimas Actualizaciones Oficiales — Gobierno Actual (DNU, Decretos y Resoluciones)
+                  </span>
+                  <span className="px-2 py-0.5 bg-orange-600 text-white text-[11px] font-bold rounded-full">
+                    {loadingInfolegLatest ? 'Cargando...' : `${infolegLatestMeta.total} recientes`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-3 shrink-0">
+                  {infolegLatestMeta.updatedAt && (
+                    <span className="text-[11px] text-orange-700 font-medium">
+                      Sync: {new Date(infolegLatestMeta.updatedAt).toLocaleDateString('es-AR', { day: '2-digit', month: 'short', year: 'numeric' })}
+                    </span>
+                  )}
+                  <span className="text-xs font-bold text-orange-800">
+                    {isLatestNormsOpen ? '▲ Ocultar' : '▼ Desplegar'}
+                  </span>
+                </div>
+              </button>
+
+              {isLatestNormsOpen && (
+                <div className="p-4 border-t border-orange-200 space-y-3 bg-orange-50/30">
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
+                    <div className="flex flex-wrap gap-1.5">
+                      {['Todas', 'DNU', 'Decreto', 'Ley', 'Resolución', 'Disposición'].map((tipo) => {
+                        const count = tipo === 'Todas'
+                          ? infolegLatestMeta.total
+                          : (infolegLatestMeta.countsByType?.[tipo] || 0);
+                        return (
+                          <button
+                            key={tipo}
+                            type="button"
+                            onClick={() => setLatestNormTypeFilter(tipo)}
+                            className={`px-2.5 py-1 rounded-full text-[11px] font-bold transition-colors ${latestNormTypeFilter === tipo ? 'bg-orange-700 text-white shadow-sm' : 'bg-white border border-orange-200 text-orange-800 hover:bg-orange-100'}`}
+                          >
+                            {tipo} ({count})
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {[
+                        { days: 7, label: '7 días' },
+                        { days: 30, label: '30 días' },
+                        { days: 90, label: '90 días' },
+                        { days: 0, label: 'Todo 2023-Presente' }
+                      ].map((win) => (
+                        <button
+                          key={win.days}
+                          type="button"
+                          onClick={() => setLatestNormWindowDays(win.days)}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${latestNormWindowDays === win.days ? 'bg-orange-900 text-white' : 'bg-orange-100 text-orange-900 hover:bg-orange-200'}`}
+                        >
+                          {win.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {loadingInfolegLatest ? (
+                    <p className="text-xs text-orange-600 py-3">Cargando normas recientes de InfoLEG...</p>
+                  ) : filteredLatestNorms.length === 0 ? (
+                    <p className="text-xs text-orange-600 py-3">
+                      No hay normas que coincidan con este filtro de tipo/ventana/eje. Probá ampliar el período a "Todo 2023-Presente" o cambiar el tipo.
+                    </p>
+                  ) : (
+                    <div className="max-h-96 overflow-y-auto pr-1 grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {filteredLatestNorms.slice(0, 30).map((item) => {
+                        const normMs = item.sortDate ? Date.parse(item.sortDate) : NaN;
+                        const isVeryRecent = Number.isFinite(normMs) && (Date.now() - normMs) <= 14 * 24 * 60 * 60 * 1000;
+                        const isDnu = item.categoryType === 'DNU';
+                        return (
+                          <div key={item.id} className="bg-white p-3.5 rounded-lg border border-orange-200 shadow-sm flex flex-col justify-between">
+                            <div>
+                              <div className="flex flex-wrap items-center justify-between gap-1.5 mb-1.5">
+                                <div className="flex items-center gap-1.5">
+                                  <span className={`px-2 py-0.5 text-[10px] font-bold rounded ${isDnu ? 'bg-red-600 text-white' : 'bg-orange-600 text-white'}`}>
+                                    {item.normType}
+                                  </span>
+                                  {isVeryRecent && (
+                                    <span className="px-1.5 py-0.5 bg-emerald-100 text-emerald-800 text-[10px] font-bold rounded">
+                                      Nuevo
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="text-[10px] text-orange-600 font-semibold">{item.date}</span>
+                              </div>
+                              <h4 className="text-xs md:text-sm font-bold text-orange-950 leading-snug mb-1">{item.title}</h4>
+                              {item.organismo && item.organismo !== item.title && (
+                                <p className="text-[10px] text-orange-500 font-semibold mb-1 truncate">{item.organismo}</p>
+                              )}
+                              <p className="text-[11px] text-orange-700 line-clamp-2 mb-2">{item.summary}</p>
+                              <span className="inline-block px-2 py-0.5 bg-orange-100 text-orange-800 text-[10px] font-semibold rounded mb-2">
+                                {item.axis}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5 pt-2 border-t border-orange-100">
+                              <a
+                                href={item.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="px-2.5 py-1 bg-orange-500 text-white rounded font-bold text-[11px] hover:bg-orange-600"
+                              >
+                                ⚖️ InfoLEG ↗
+                              </a>
+                              {item.boUrl && (
+                                <a
+                                  href={item.boUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="px-2.5 py-1 bg-orange-100 text-orange-900 rounded font-semibold text-[11px] hover:bg-orange-200"
+                                >
+                                  📜 Norma Original ↗
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
             {/* BUSCADOR BAJO DEMANDA: SOLO DESCARGA LOS ARCHIVOS AL INTERACTUAR */}
-            <div className="mb-4">
+            <div className="mb-4 flex flex-col sm:flex-row gap-2">
               <input
                 type="search"
                 value={gazetteSearch}
@@ -1821,8 +2184,17 @@ const FadecsWorkspace = () => {
                   if (!infolegLoaded) loadInfolegOnDemand();
                 }}
                 placeholder="Buscar por número de Ley/DNU o palabra clave (carga la base actualizada al escribir)..."
-                className="w-full px-4 py-2.5 bg-white border border-orange-300 rounded-lg text-xs md:text-sm text-orange-900 focus:ring-2 focus:ring-orange-400 outline-none shadow-sm"
+                className="flex-1 px-4 py-2.5 bg-white border border-orange-300 rounded-lg text-xs md:text-sm text-orange-900 focus:ring-2 focus:ring-orange-400 outline-none shadow-sm"
               />
+              {infolegLoaded && (
+                <button
+                  type="button"
+                  onClick={() => setGazetteSortMode((prev) => prev === 'recent' ? 'milestones' : 'recent')}
+                  className="px-3 py-2 bg-orange-100 border border-orange-300 text-orange-900 rounded-lg text-xs font-bold hover:bg-orange-200 whitespace-nowrap"
+                >
+                  {gazetteSortMode === 'recent' ? '📅 Orden: Más recientes' : '⭐ Orden: Hitos primero'}
+                </button>
+              )}
             </div>
 
             {/* FILTRO POR TITULOS / EJES METODOLOGICOS DE LAS JORNADAS */}

@@ -1,18 +1,33 @@
 import base64
+from datetime import datetime, timezone
 import json
 import os
 import re
-from google.oauth2 import service_account
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload
-import pandas as pd
-import requests
+import sys
+
+try:
+  from google.oauth2 import service_account
+  from googleapiclient.discovery import build
+  from googleapiclient.http import MediaFileUpload
+except ImportError:
+  service_account = None
+  build = None
+  MediaFileUpload = None
+
+try:
+  import pandas as pd
+  import requests
+except ImportError:
+  pd = None
+  requests = None
 
 CKAN_INFOLEG_API = "https://datos.jus.gob.ar/api/3/action/package_show?id=base-de-datos-legislativos-infoleg"
 CKAN_SAIJ_API = "https://datos.jus.gob.ar/api/3/action/package_show?id=base-saij-de-normativa-provincial"
 OUTPUT_DIR = "public/data"
 LIMITE_NORMAS_NACIONAL = 5000
 LIMITE_NORMAS_PROVINCIAL = 2000
+LIMITE_ULTIMAS_GOBIERNO_ACTUAL = 80
+PERIODO_GOBIERNO_ACTUAL = "Javier Milei (2023-Presente)"
 
 
 def normalizar_texto(texto):
@@ -139,6 +154,89 @@ def clasificar_periodo(fecha_str):
   if fecha >= "2023-12-10":
     return "Javier Milei (2023-Presente)"
   return "Néstor Kirchner y Cristina Fernández (2003-2015)"
+
+
+def clasificar_categoria_norma(tipo_norma, titulo_resumido="", titulo_sumario="", texto_resumido=""):
+  tipo_norm = normalizar_texto(str(tipo_norma or ""))
+  texto_comp = normalizar_texto(
+      f"{tipo_norma} {titulo_resumido} {titulo_sumario} {texto_resumido}"
+  )
+  if (
+      "necesidad y urgencia" in texto_comp
+      or re.search(r"\bdnu\b", tipo_norm)
+      or re.search(r"\bdnu\b", normalizar_texto(str(titulo_resumido or "")))
+  ):
+    return "DNU"
+  if "ley" in tipo_norm:
+    return "Ley"
+  if "decreto" in tipo_norm:
+    return "Decreto"
+  if "resolucion" in tipo_norm:
+    return "Resolución"
+  if "disposicion" in tipo_norm:
+    return "Disposición"
+  return "Otra norma"
+
+
+def obtener_fecha_orden(registro):
+  for campo in ("fecha_boletin", "fecha_publicacion", "fecha_sancion"):
+    val = str(registro.get(campo, "") or "").strip()[:10]
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", val):
+      return val
+  return ""
+
+
+def generar_infoleg_ultimas(registros, ruta_salida):
+  recientes = []
+  for r in registros:
+    if r.get("period") != PERIODO_GOBIERNO_ACTUAL:
+      continue
+    fecha_orden = obtener_fecha_orden(r)
+    categoria = clasificar_categoria_norma(
+        r.get("tipo_norma", ""),
+        r.get("titulo_resumido", ""),
+        r.get("titulo_sumario", ""),
+        r.get("texto_resumido", ""),
+    )
+    recientes.append({
+        "id_norma": str(r.get("id_norma", "")),
+        "tipo_norma": str(r.get("tipo_norma", "") or "Norma"),
+        "categoria_norma": categoria,
+        "numero_norma": str(r.get("numero_norma", "")),
+        "fecha_sancion": str(r.get("fecha_sancion", "")),
+        "fecha_boletin": str(r.get("fecha_boletin", "") or r.get("fecha_publicacion", "")),
+        "fecha_orden": fecha_orden,
+        "organismo": str(r.get("organismo", "") or r.get("titulo_sumario", "")),
+        "titulo_resumido": str(r.get("titulo_resumido", "")),
+        "titulo_sumario": str(r.get("titulo_sumario", "")),
+        "texto_resumido": str(r.get("texto_resumido", "")),
+        "texto_original": str(r.get("texto_original", "")),
+        "texto_actualizado": str(r.get("texto_actualizado", "")),
+        "modifica_a": str(r.get("modifica_a", "0")),
+        "modificada_por": str(r.get("modificada_por", "0")),
+        "axis": str(r.get("axis", "")),
+        "period": PERIODO_GOBIERNO_ACTUAL,
+    })
+
+  recientes.sort(key=lambda item: (item["fecha_orden"], item["id_norma"]), reverse=True)
+  recientes = recientes[:LIMITE_ULTIMAS_GOBIERNO_ACTUAL]
+
+  counts_by_type = {}
+  for item in recientes:
+    cat = item["categoria_norma"]
+    counts_by_type[cat] = counts_by_type.get(cat, 0) + 1
+
+  payload = {
+      "updatedAt": datetime.now(timezone.utc).isoformat(),
+      "period": PERIODO_GOBIERNO_ACTUAL,
+      "total": len(recientes),
+      "countsByType": counts_by_type,
+      "items": recientes,
+  }
+  with open(ruta_salida, "w", encoding="utf-8") as f:
+    json.dump(payload, f, ensure_ascii=False)
+  print(f"Guardado {ruta_salida} con {len(recientes)} normas recientes del gobierno actual.")
+  return payload
 
 
 def limpiar_columnas(df):
@@ -351,6 +449,8 @@ def procesar_todo():
             "tipo_norma",
             "numero_norma",
             "fecha_sancion",
+            "fecha_boletin",
+            "organismo",
             "titulo_resumido",
             "titulo_sumario",
             "texto_resumido",
@@ -385,6 +485,11 @@ def procesar_todo():
   df_final.to_json(ruta_busqueda, orient="records", force_ascii=False)
   archivos_generados.append(ruta_busqueda)
   print(f"Guardado {ruta_busqueda} con {len(df_final)} normas clasificadas.")
+
+  ruta_ultimas = os.path.join(OUTPUT_DIR, "infoleg-ultimas.json")
+  registros_final = df_final.to_dict(orient="records") if not df_final.empty else []
+  generar_infoleg_ultimas(registros_final, ruta_ultimas)
+  archivos_generados.append(ruta_ultimas)
 
   # Usamos el mismo nombre que el archivo que ya subiste a tu carpeta de Drive para que el bot lo actualice directo
   ruta_txt_nacional = os.path.join(
@@ -500,4 +605,11 @@ def procesar_todo():
 
 
 if __name__ == "__main__":
-  procesar_todo()
+  if "--solo-ultimas" in sys.argv:
+    ruta_existente = os.path.join(OUTPUT_DIR, "infoleg-busqueda.json")
+    ruta_ultimas = os.path.join(OUTPUT_DIR, "infoleg-ultimas.json")
+    with open(ruta_existente, "r", encoding="utf-8") as f:
+      registros_existentes = json.load(f)
+    generar_infoleg_ultimas(registros_existentes, ruta_ultimas)
+  else:
+    procesar_todo()

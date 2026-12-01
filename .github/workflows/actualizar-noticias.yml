@@ -1,0 +1,33 @@
+name: Actualizar Noticias Regionales
+
+on:
+  schedule:
+    - cron: '0 11,15,19,23 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  actualizar-noticias:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar código del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Procesar RSS regionales y Google News con filtros estrictos
+        run: python scripts/procesar_noticias.py
+
+      - name: Guardar JSON actualizado en el repositorio
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add public/data/noticias-actualizadas.json
+          git diff --staged --quiet || git commit -m "chore: actualizar noticias regionales pre-filtradas"
+          git push
