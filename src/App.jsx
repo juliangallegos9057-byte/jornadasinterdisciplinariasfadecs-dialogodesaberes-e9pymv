@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from 'firebase/auth';
-import { getFirestore, collection, addDoc, query, orderBy, limit, onSnapshot, serverTimestamp, doc, setDoc, deleteDoc, updateDoc, getDocs } from 'firebase/firestore';
 import { getFirestore, collection, addDoc, query, where, orderBy, limit, onSnapshot, serverTimestamp, doc, getDoc, setDoc, deleteDoc, updateDoc, getDocs, deleteField } from 'firebase/firestore';
 
 // 1. Configuracion de Firebase
@@ -148,7 +147,6 @@ const isValidGoogleUrl = (urlString) => {
   const trimmed = urlString.trim();
   if (trimmed.length > 500 || /\s/.test(trimmed)) return false;
   try {
-    const parsed = new URL(urlString.trim());
     const parsed = new URL(trimmed);
     return (
       parsed.protocol === 'https:' &&
@@ -666,7 +664,6 @@ const getInitialCachedNews = () => {
 const FadecsWorkspace = () => {
   const [user, setUser] = useState(null);
   const [currentView, setCurrentView] = useState('chat-general');
-  const [roomsList, setRoomsList] = useState(DEFAULT_ROOMS);
   const [roomsList, setRoomsList] = useState([]);
   const [roomsLoaded, setRoomsLoaded] = useState(false);
   const [editingRoomId, setEditingRoomId] = useState(null);
@@ -676,7 +673,6 @@ const FadecsWorkspace = () => {
   const [activeDocUrl, setActiveDocUrl] = useState('');
   const [docInput, setDocInput] = useState('');
   const [docError, setDocError] = useState('');
-  const [roomAllowedEmails, setRoomAllowedEmails] = useState([]);
   const [newAllowedEmailInput, setNewAllowedEmailInput] = useState('');
 
   const [lastArchiveSyncMs, setLastArchiveSyncMs] = useState(0);
@@ -778,24 +774,13 @@ const FadecsWorkspace = () => {
     }
   };
 
-  // Filtrado de visibilidad silencioso: cada usuario solo ve las salas donde su correo esta habilitado
   // Filtrado de visibilidad: Firestore ya devuelve solo las salas autorizadas para no-admins
   const visibleRooms = isAdmin
     ? roomsList
-    : roomsList.filter((rm) => {
-        const list = Array.isArray(rm.allowedEmails)
-          ? rm.allowedEmails.map(e => String(e).toLowerCase().trim())
-          : [];
-        return list.includes(userEmailLower);
-      });
     : roomsList.filter((rm) => normalizeEmailList(rm.allowedEmails).includes(userEmailLower));
 
   const isCurrentRoomView = currentView.startsWith('sala-');
   const currentRoomObj = roomsList.find(r => r.id === currentView);
-  const currentRoomEmailsFromConfig = Array.isArray(currentRoomObj?.allowedEmails)
-    ? currentRoomObj.allowedEmails.map(e => String(e).toLowerCase().trim())
-    : [];
-  const effectiveAllowedEmails = Array.from(new Set([...currentRoomEmailsFromConfig, ...roomAllowedEmails]));
   const effectiveAllowedEmails = normalizeEmailList(currentRoomObj?.allowedEmails);
   const hasRoomAccess = !isCurrentRoomView || isAdmin || effectiveAllowedEmails.includes(userEmailLower);
 
@@ -806,11 +791,9 @@ const FadecsWorkspace = () => {
       setCurrentView('chat-general');
       return;
     }
-    if (isCurrentRoomView && !hasRoomAccess) {
     if (isCurrentRoomView && roomsLoaded && !hasRoomAccess) {
       setCurrentView('chat-general');
     }
-  }, [currentView, isCurrentRoomView, hasRoomAccess, isAdmin, user]);
   }, [currentView, isCurrentRoomView, roomsLoaded, hasRoomAccess, isAdmin, user]);
 
   // 2. Control de Sesion
@@ -831,10 +814,8 @@ const FadecsWorkspace = () => {
 
   const logout = () => signOut(auth);
 
-  // 3. Sincronizacion de Configuracion General
   // 3. Sincronizacion de Salas desde coleccion /salas (sin exponer allowedEmails globales)
   useEffect(() => {
-    if (!user) return;
     if (!user || !userEmailLower) {
       setRoomsList([]);
       setRoomsLoaded(false);
@@ -883,14 +864,6 @@ const FadecsWorkspace = () => {
     const unsub = onSnapshot(doc(db, 'config', 'general'), (docSnap) => {
       if (docSnap.exists()) {
         const data = docSnap.data();
-        if (Array.isArray(data.roomsList) && data.roomsList.length > 0) {
-          setRoomsList(data.roomsList.map(r => ({
-            ...r,
-            allowedEmails: Array.isArray(r.allowedEmails) ? r.allowedEmails : []
-          })));
-        } else if (data.roomsCount) {
-          const count = Math.min(Math.max(1, Number(data.roomsCount) || 3), 30);
-          const generated = Array.from({ length: count }).map((_, idx) => ({
         setLastArchiveSyncMs(Number(data.lastArchiveSyncMs) || 0);
       }
     });
@@ -933,12 +906,10 @@ const FadecsWorkspace = () => {
             name: `Monografía ${idx + 1}`,
             allowedEmails: []
           }));
-          setRoomsList(generated);
           hasLegacyConfigRooms = true;
         } else if (existingMap.size === 0) {
           legacyRooms = DEFAULT_ROOMS;
         }
-        setLastArchiveSyncMs(Number(data.lastArchiveSyncMs) || 0);
 
         const writes = [];
         const handledIds = new Set();
@@ -1005,9 +976,6 @@ const FadecsWorkspace = () => {
         console.error('Error al migrar salas hacia /salas:', err);
         salasBackfillDoneRef.current = false;
       }
-    });
-    return () => unsub();
-  }, [user]);
     };
 
     runSalasBackfill();
@@ -1026,17 +994,13 @@ const FadecsWorkspace = () => {
     return () => unsubArchive();
   }, [user, isAdmin, currentView]);
 
-  // Crear nueva sala de monografia
   // Crear nueva sala de monografia directamente en /salas/{salaId}
   const handleAddRoom = async () => {
     if (!isAdmin || roomsList.length >= 30) return;
     const nextNum = roomsList.length + 1;
     const uniqueId = `sala-${Date.now()}`;
-    const updated = [...roomsList, { id: uniqueId, name: `Monografía ${nextNum}`, allowedEmails: [] }];
-    setRoomsList(updated);
     const roomName = `Monografía ${nextNum}`;
     try {
-      await setDoc(doc(db, 'config', 'general'), { roomsList: updated }, { merge: true });
       await setDoc(doc(db, 'salas', uniqueId), {
         name: roomName,
         allowedEmails: [],
@@ -1048,70 +1012,47 @@ const FadecsWorkspace = () => {
     }
   };
 
-  // Editar nombre de una monografia especifica
   // Editar nombre de una monografia especifica en /salas/{roomId}
   const handleSaveRoomName = async (roomId) => {
-    if (!isAdmin) return;
-    const trimmed = editingRoomName.trim();
     if (!isAdmin || !roomId || roomId === 'chat-general') return;
     const trimmed = editingRoomName.trim().slice(0, 100);
     if (!trimmed) return;
-    const updated = roomsList.map(r => r.id === roomId ? { ...r, name: trimmed } : r);
-    setRoomsList(updated);
     setEditingRoomId(null);
     setEditingRoomName('');
     try {
-      await setDoc(doc(db, 'config', 'general'), { roomsList: updated }, { merge: true });
       await setDoc(doc(db, 'salas', roomId), { name: trimmed }, { merge: true });
     } catch (err) {
       console.error('Error al renombrar sala:', err);
     }
   };
 
-  // Eliminar especificamente la monografia elegida
   // Eliminar especificamente la monografia elegida en /salas/{roomId}
   const handleDeleteSpecificRoom = async (roomObj) => {
-    if (!isAdmin) return;
     if (!isAdmin || !roomObj?.id || roomObj.id === 'chat-general') return;
     if (!window.confirm(`¿Seguro que deseas eliminar "${roomObj.name}" de la lista de grupos?`)) return;
-    const updated = roomsList.filter(r => r.id !== roomObj.id);
-    setRoomsList(updated);
     if (currentView === roomObj.id) {
       setCurrentView('chat-general');
     }
     try {
-      await setDoc(doc(db, 'config', 'general'), { roomsList: updated }, { merge: true });
       await deleteDoc(doc(db, 'salas', roomObj.id));
     } catch (err) {
       console.error('Error al eliminar sala:', err);
     }
   };
 
-  // Agregar correo autorizado a una sala de monografia
   // Agregar correo autorizado (normalizado con trim + minusculas) en /salas/{currentView}
   const handleAddAllowedEmail = async (e) => {
     e.preventDefault();
     if (!isAdmin || !isCurrentRoomView) return;
     const cleanEmail = newAllowedEmailInput.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) return;
-    if (effectiveAllowedEmails.includes(cleanEmail)) {
     if (effectiveAllowedEmails.includes(cleanEmail) || effectiveAllowedEmails.length >= 100) {
       setNewAllowedEmailInput('');
       return;
     }
-    const updatedEmails = [...effectiveAllowedEmails, cleanEmail];
-    setRoomAllowedEmails(updatedEmails);
-    const updatedRoomsList = roomsList.map(r =>
-      r.id === currentView ? { ...r, allowedEmails: updatedEmails } : r
-    );
-    setRoomsList(updatedRoomsList);
     const updatedEmails = normalizeEmailList([...effectiveAllowedEmails, cleanEmail]);
     setNewAllowedEmailInput('');
     try {
-      await Promise.all([
-        setDoc(doc(db, 'salas', currentView), { allowedEmails: updatedEmails }, { merge: true }),
-        setDoc(doc(db, 'config', 'general'), { roomsList: updatedRoomsList }, { merge: true })
-      ]);
       await setDoc(
         doc(db, 'salas', currentView),
         {
@@ -1125,24 +1066,14 @@ const FadecsWorkspace = () => {
     }
   };
 
-  // Quitar correo autorizado de una sala
   // Quitar correo autorizado de /salas/{currentView}
   const handleRemoveAllowedEmail = async (emailToRemove) => {
     if (!isAdmin || !isCurrentRoomView) return;
-    const updatedEmails = effectiveAllowedEmails.filter(em => em !== emailToRemove);
-    setRoomAllowedEmails(updatedEmails);
-    const updatedRoomsList = roomsList.map(r =>
-      r.id === currentView ? { ...r, allowedEmails: updatedEmails } : r
     const normalizedTarget = String(emailToRemove || '').trim().toLowerCase();
     const updatedEmails = normalizeEmailList(
       effectiveAllowedEmails.filter((em) => em !== normalizedTarget)
     );
-    setRoomsList(updatedRoomsList);
     try {
-      await Promise.all([
-        setDoc(doc(db, 'salas', currentView), { allowedEmails: updatedEmails }, { merge: true }),
-        setDoc(doc(db, 'config', 'general'), { roomsList: updatedRoomsList }, { merge: true })
-      ]);
       await setDoc(doc(db, 'salas', currentView), { allowedEmails: updatedEmails }, { merge: true });
     } catch (err) {
       console.error('Error al quitar correo de la sala:', err);
@@ -1217,7 +1148,6 @@ const FadecsWorkspace = () => {
 
   // Verificador sin bucles para el auto-archivado cada 24 horas (solo se ejecuta en cuentas autorizadas)
   useEffect(() => {
-    if (!user || !isAdmin || archiveRunningRef.current) return;
     if (!user || !isAdmin || !roomsLoaded || archiveRunningRef.current) return;
     const now = Date.now();
     let localLastCheck = 0;
@@ -1230,7 +1160,6 @@ const FadecsWorkspace = () => {
     if (effectiveLastSync === 0 || now - effectiveLastSync >= AUTO_ARCHIVE_INTERVAL_MS) {
       runDebateArchiveSync(false);
     }
-  }, [user, isAdmin]);
   }, [user, isAdmin, roomsLoaded]);
 
   // Copiar directamente al portapapeles del celular para pegar en la app de Google Docs con 1 toque
@@ -1423,11 +1352,9 @@ const FadecsWorkspace = () => {
     }
   }, [currentView]);
 
-  // 6. Sincronizacion de metadatos de la Sala (solo si el usuario tiene acceso a esa sala)
   // 6. Sincronizacion del documento activo desde el objeto en tiempo real de la sala
   useEffect(() => {
     if (!user || !currentView.startsWith('sala-') || !hasRoomAccess) {
-      setRoomAllowedEmails([]);
       setActiveDocUrl('');
       return;
     }
@@ -1435,24 +1362,6 @@ const FadecsWorkspace = () => {
     const storedUrl = currentRoomObj?.docUrl || '';
     setActiveDocUrl(isValidGoogleUrl(storedUrl) ? storedUrl : '');
   }, [currentView, user, hasRoomAccess, currentRoomObj?.docUrl]);
-
-    const unsubDoc = onSnapshot(doc(db, 'salas', currentView), (docSnap) => {
-      if (docSnap.exists()) {
-        const data = docSnap.data();
-        const storedUrl = data.docUrl || '';
-        setActiveDocUrl(isValidGoogleUrl(storedUrl) ? storedUrl : '');
-        const allowed = Array.isArray(data.allowedEmails)
-          ? data.allowedEmails.map(e => String(e).toLowerCase().trim())
-          : [];
-        setRoomAllowedEmails(allowed);
-      } else {
-        setActiveDocUrl('');
-        setRoomAllowedEmails([]);
-      }
-    });
-
-    return () => unsubDoc();
-  }, [currentView, user, hasRoomAccess]);
 
   // 7. Sincronizacion de Mensajes optimizada
   useEffect(() => {
@@ -1486,7 +1395,6 @@ const FadecsWorkspace = () => {
   // 8. Enviar, Editar y Borrar Mensajes
   const sendMessage = async (e) => {
     e.preventDefault();
-    if (!hasRoomAccess) return;
     if (!hasRoomAccess || !user || !userEmailLower) return;
     const trimmed = newMessage.trim();
     if (!trimmed || trimmed.length > MAX_MSG_LENGTH || isSending) return;
@@ -1497,7 +1405,6 @@ const FadecsWorkspace = () => {
       await addDoc(collection(db, 'salas', currentView, 'mensajes'), {
         text: trimmed,
         sender: user.displayName || 'Participante',
-        email: user.email,
         email: userEmailLower,
         uid: user.uid,
         createdAt: serverTimestamp()
@@ -1542,12 +1449,10 @@ const FadecsWorkspace = () => {
 
   const handleDocSubmit = async (e) => {
     e.preventDefault();
-    if (!hasRoomAccess) return;
     if (!hasRoomAccess || !isCurrentRoomView) return;
     const trimmedUrl = docInput.trim();
 
     if (!isValidGoogleUrl(trimmedUrl)) {
-      setDocError('Por seguridad, solo se permiten enlaces oficiales de Google Docs o Google Drive.');
       setDocError('Por seguridad, solo se permiten enlaces oficiales de Google Docs o Google Drive (máx. 500 caracteres).');
       return;
     }
@@ -1556,11 +1461,9 @@ const FadecsWorkspace = () => {
     setActiveDocUrl(trimmedUrl);
     setDocInput('');
     try {
-      await setDoc(doc(db, 'salas', currentView), { docUrl: trimmedUrl }, { merge: true });
       await updateDoc(doc(db, 'salas', currentView), { docUrl: trimmedUrl });
     } catch (err) {
       console.error('Error al guardar enlace del documento:', err);
-      setDocError('No se pudo guardar el enlace. Verifica tu conexión.');
       setDocError('No se pudo guardar el enlace. Verifica tu conexión o permisos.');
     }
   };
@@ -2216,7 +2119,6 @@ const FadecsWorkspace = () => {
                 <div className="flex-1 p-3 md:p-4 overflow-y-auto bg-orange-50/30 flex flex-col gap-3">
                   {messages.length === 0 && <div className="text-center text-xs text-orange-400 mt-4">Comienza el debate...</div>}
                   {messages.map((msg) => {
-                    const isMine = msg.email === user.email;
                     const isMine = msg.uid
                       ? msg.uid === user.uid
                       : String(msg.email || '').trim().toLowerCase() === userEmailLower;
