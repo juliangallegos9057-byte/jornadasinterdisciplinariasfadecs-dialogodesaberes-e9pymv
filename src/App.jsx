@@ -810,6 +810,44 @@ const DEFAULT_ROOMS = [
   { id: 'sala-3', name: 'Monografía 3', allowedEmails: [] }
 ];
 
+const READING_MATERIALS_LINKS = [
+  {
+    id: 'clacso',
+    institution: 'CLACSO',
+    title: 'Biblioteca y Repositorio Digital CLACSO',
+    description: 'Repositorio de acceso abierto del Consejo Latinoamericano de Ciencias Sociales con libros, documentos de trabajo, tesis y publicaciones regionales.',
+    url: 'https://biblioteca-repositorio.clacso.edu.ar/home'
+  },
+  {
+    id: 'scielo-ar',
+    institution: 'SciELO Argentina',
+    title: 'SciELO Argentina — Índice de Revistas Científicas',
+    description: 'Listado alfabético de revistas científicas argentinas de acceso abierto evaluadas por pares en ciencias sociales, humanidades y otras disciplinas.',
+    url: 'https://www.scielo.org.ar/scielo.php?script=sci_alphabetic&lng=es&nrm=iso'
+  },
+  {
+    id: 'revistas-fahce',
+    institution: 'UNLP — FaHCE',
+    title: 'Portal de Revistas de la FaHCE (UNLP)',
+    description: 'Revistas académicas digitales editadas por la Facultad de Humanidades y Ciencias de la Educación de la Universidad Nacional de La Plata.',
+    url: 'https://www.revistas.fahce.unlp.edu.ar/'
+  },
+  {
+    id: 'sedici-unlp',
+    institution: 'UNLP — SEDICI',
+    title: 'SEDICI — Repositorio Institucional UNLP',
+    description: 'Servicio de Difusión de la Creación Intelectual de la Universidad Nacional de La Plata: artículos, tesis, libros y ponencias en acceso abierto.',
+    url: 'https://sedici.unlp.edu.ar/discover'
+  },
+  {
+    id: 'rdi-uncoma',
+    institution: 'UNCo — RDI',
+    title: 'RDI UNComa — Repositorio Digital Institucional',
+    description: 'Repositorio Digital Institucional de la Universidad Nacional del Comahue ordenado por incorporaciones más recientes (tesis, artículos y producción académica).',
+    url: 'https://rdi.uncoma.edu.ar/search?spc.page=1&spc.sf=dc.date.accessioned&spc.sd=DESC'
+  }
+];
+
 // Lectura segura de cache RSS desde localStorage al iniciar
 const getInitialCachedNews = () => {
   try {
@@ -2008,6 +2046,12 @@ const FadecsWorkspace = () => {
               <span>📚 Repositorio Bibliográfico</span>
               <span className="text-xs opacity-70">↗</span>
             </a>
+            <button
+              onClick={() => selectView('materiales-lectura')}
+              className={`w-full text-left px-3 py-2.5 rounded-md transition-colors mt-1 text-sm font-medium leading-snug ${currentView === 'materiales-lectura' ? 'bg-orange-500 text-white shadow' : 'hover:bg-orange-200 text-orange-800'}`}
+            >
+              📖 Diversos materiales de lectura y revistas digitales
+            </button>
           </div>
 
           {(isAdmin || visibleRooms.length > 0) && (
@@ -2592,6 +2636,54 @@ const FadecsWorkspace = () => {
                       : (compiledSalasText || 'Todavía no se generó la vista previa. Tocá el botón "🔄 Actualizar Registro 24h Ahora" arriba.')}
                   </pre>
                 </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* VISTA 3B: DIVERSOS MATERIALES DE LECTURA Y REVISTAS DIGITALES */}
+        {currentView === 'materiales-lectura' && (
+          <div className="flex-1 overflow-y-auto p-4 md:p-8 bg-orange-50/50">
+            <div className="max-w-5xl mx-auto">
+              <div className="mb-6 pb-4 border-b border-orange-200">
+                <h2 className="text-2xl md:text-3xl font-bold text-orange-800">
+                  Diversos materiales de lectura y revistas digitales
+                </h2>
+                <p className="text-xs md:text-sm text-orange-600 mt-1">
+                  Accesos directos a bibliotecas abiertas, repositorios universitarios y portales de revistas científicas para consulta bibliográfica de las Jornadas.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
+                {READING_MATERIALS_LINKS.map((item) => (
+                  <div
+                    key={item.id}
+                    className="bg-white p-5 md:p-6 rounded-xl shadow-sm border border-orange-200 hover:shadow-md transition-shadow flex flex-col justify-between"
+                  >
+                    <div>
+                      <span className="inline-block px-2.5 py-0.5 bg-orange-100 text-orange-800 text-[11px] font-bold rounded-full mb-2">
+                        {item.institution}
+                      </span>
+                      <h3 className="text-base md:text-lg font-bold text-orange-900 mb-2 leading-snug">
+                        {item.title}
+                      </h3>
+                      <p className="text-orange-700 text-xs md:text-sm mb-3 leading-relaxed">
+                        {item.description}
+                      </p>
+                      <p className="text-[11px] text-orange-500 break-all mb-4 font-mono">
+                        {item.url}
+                      </p>
+                    </div>
+                    <a
+                      href={item.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 bg-orange-500 text-white rounded-lg font-bold text-xs md:text-sm hover:bg-orange-600 shadow-sm transition-colors self-start"
+                    >
+                      📖 Acceder al portal ↗
+                    </a>
+                  </div>
+                ))}
               </div>
             </div>
           </div>
