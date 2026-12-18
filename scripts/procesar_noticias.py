@@ -23,18 +23,20 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 OUTPUT_PATH = os.path.join("public", "data", "noticias-actualizadas.json")
-MAX_PER_AXIS = 10
+MAX_PER_AXIS = 12
 MAX_PER_SOURCE_PER_AXIS = 2
-MAX_PER_SOURCE_GLOBAL = 8
-RETENTION_DAYS = 45
+MAX_PER_SOURCE_GLOBAL = 10
+RETENTION_DAYS = 90
 RETENTION_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000
 LEAD_CHAR_LIMIT = 260
+SNIPPET_CHAR_LIMIT = 300
 REQUEST_TIMEOUT = 10
 MAX_RSS_BYTES = 1_500_000
 
 EXCLUDED_URL_SEGMENTS = (
-    "/policiales/", "/policial/", "/deportes/", "/deporte/",
-    "/espectaculos/", "/espectaculo/", "/horoscopo/", "/farandula/",
+    "/policiales/", "/policial/", "/policia/", "/seguridad/", "/judiciales/",
+    "/deportes/", "/deporte/", "/espectaculos/", "/espectaculo/",
+    "/horoscopo/", "/farandula/", "/clima/", "/tiempo/",
     "/pais/", "/mundo/", "/internacionales/", "/internacional/",
 )
 
@@ -126,6 +128,7 @@ EXCLUDED_OTHER_PROVINCES = [
     "general pico", "san luis", "san juan", "la rioja", "catamarca",
     "santiago del estero", "chaco", "resistencia", "formosa", "misiones",
     "posadas", "corrientes", "entre rios", "parana",
+    "patagones", "carmen de patagones", "puerto montt", "osorno", "temuco", "chile",
 ]
 
 # Exclusiones evaluadas con límite de palabra (\b) para evitar falsos positivos
@@ -133,20 +136,25 @@ EXCLUDED_OTHER_PROVINCES = [
 GLOBAL_EXCLUSIONS = [
     "accidente", "choque", "choco", "colision", "siniestro vial", "volco", "vuelco",
     "muerto", "fallecio", "fallecido", "fatal",
-    "policial", "policiales", "detenido", "detenidos", "detuvieron", "comisaria", "911",
-    "robo", "robos", "robaron", "asalto", "asaltaron", "hurto", "fuga",
-    "allanaron", "allanamiento", "secuestraron", "pedido de captura",
+    "policial", "policiales", "policia", "gendarmeria", "prefectura",
+    "detenido", "detenidos", "detuvieron", "comisaria", "911",
+    "robo", "robos", "robaron", "asalto", "asaltaron", "hurto", "fuga", "escapo", "profugo",
+    "allanan", "allanar", "allanaron", "allanamiento", "secuestraron", "pedido de captura",
     "machete", "machetazos", "golpear", "disparo", "balazo", "tiroteo", "armas", "municiones",
-    "crimen", "homicidio", "autopsia", "estafa", "narcotrafico",
+    "crimen", "homicidio", "autopsia", "estafa", "narcotrafico", "narco", "narcomenudeo",
+    "estupefacientes", "cocaina", "marihuana", "abuso infantil", "abuso sexual",
+    "abusar", "violar", "violacion", "condenado", "condenaron", "prision",
+    "prision preventiva", "imputado", "imputados", "tobillera",
     "incendio", "incendios", "fuego arraso", "controles sobre el fuego",
-    "pronostico del tiempo", "alerta meteorologico", "meteorologico",
+    "pronostico del tiempo", "alerta meteorologico", "meteorologico", "tornado", "temporal",
     "futbol", "colapinto", "superliga", "copa libertadores", "primera division",
     "torneo", "campeonato", "campeones", "campeonas",
     "torneo apertura", "torneo clausura", "boca juniors", "river plate", "seleccion argentina",
     "papa francisco", "vaticano", "espectaculo", "espectaculos", "famosos", "farandula",
     "horoscopo", "gran hermano", "quiniela", "loteria", "telekino",
+    "cajas navidenas", "navidad solidaria", "papa noel",
     "cayo al arroyo", "cayo al canal", "rescataron", "ahogado", "buscan a",
-    "ambulancia", "herido", "heridos", "heridas", "hospitalizaron",
+    "ambulancia", "herido", "heridos", "heridas", "lesionado", "lesionados", "lesionadas", "hospitalizaron",
 ]
 
 THEMATIC_FEEDS = [
@@ -395,36 +403,60 @@ def matches_category_strictly(title: str, desc: str, source_name: str, category:
     return any(has_term(norm_title, w) for w in core_resource) and any(has_term(norm_text, w) for w in social_impact)
 
   if category == "Desigualdades Socio-Territoriales":
-    terms = [
-        "pobreza", "indigencia", "desigualdad", "alquiler", "vivienda", "viviendas", "habitacional",
+    title_or_core_terms = [
+        "pobreza", "indigencia", "desigualdad", "alquiler", "alquileres", "vivienda", "viviendas", "habitacional",
         "barrio popular", "barrios populares", "toma de tierra", "toma de tierras", "asentamiento",
-        "tarifazo", "tarifas", "servicios basicos", "vulnerabilidad", "acceso al agua", "agua potable",
-        "canasta basica", "hacina", "loteo", "loteos", "emergencia habitacional", "neuquen habita",
-        "ipvu", "ippv", "desalojo", "desalojos", "comedor comunitario", "comedores", "cloacas",
-        "red de gas", "transporte publico", "boleto estudiantil", "emergencia alimentaria",
+        "tarifazo", "servicios basicos", "acceso al agua", "agua potable", "canasta basica",
+        "hacina", "loteo", "loteos", "emergencia habitacional", "neuquen habita", "ipvu", "ippv",
+        "desalojo", "desalojos", "comedor comunitario", "comedores comunitarios", "cloacas",
+        "red de gas", "boleto estudiantil", "emergencia alimentaria", "soluciones habitacionales",
     ]
-    return any(has_term(norm_text, w) for w in terms)
+    support_terms = ["tarifas", "vulnerabilidad", "transporte publico", "obras publicas", "infraestructura"]
+    return any(has_term(norm_title, w) for w in title_or_core_terms) or (
+        any(has_term(norm_text, w) for w in title_or_core_terms)
+        and (any(has_term(norm_title, w) for w in support_terms) or sum(1 for w in title_or_core_terms if has_term(norm_text, w)) >= 2)
+    )
 
   if category == "Configuraciones y Reformas Laborales":
-    terms = [
+    strong_labor_terms = [
         "reforma laboral", "precarizacion", "despido", "sindicato", "gremio", "gremios",
-        "trabajador", "paritaria", "paritarias", "huelga", "paro docente", "convenio colectivo",
+        "paritaria", "paritarias", "huelga", "paro", "paro docente", "convenio colectivo",
         "flexibilizacion", "estabilidad laboral", "preventivo de crisis", "conflicto laboral",
-        "reclamo salarial", "desdoblamiento salarial", "ate", "unter", "aten", "adunc", "soyem",
+        "reclamo salarial", "desdoblamiento salarial", "juicio laboral", "juicios laborales",
+        "pase a planta", "aumento salarial", "bono", "descuentos sindicales",
+        "ate", "unter", "aten", "adunc", "soyem",
     ]
-    return any(has_term(norm_text, w) for w in terms)
+    general_labor_terms = ["trabajador", "salarios", "salarial", "empleo", "laboral", "laborales"]
+    electoral_noise = ["candidata", "candidato", "campana electoral", "intendenta", "elecciones"]
+    if any(has_term(norm_title, w) for w in electoral_noise) and not any(has_term(norm_title, w) for w in strong_labor_terms):
+      return False
+    return any(has_term(norm_title, w) for w in strong_labor_terms) or (
+        any(has_term(norm_text, w) for w in strong_labor_terms)
+        and any(has_term(norm_text, w) for w in general_labor_terms)
+    )
 
   if category == "Políticas de Inversión (RIGI / Súper RIGI)":
-    terms = ["rigi", "super rigi", "regimen de incentivo", "grandes inversiones", "adhesion al rigi"]
-    return any(has_term(norm_text, w) for w in terms)
+    rigi_terms = ["rigi", "super rigi", "regimen de incentivo", "grandes inversiones", "adhesion al rigi"]
+    investment_context = [
+        "inversion", "inversiones", "proyecto", "proyectos", "aprobacion", "aprobo",
+        "ley", "senado", "diputados", "petroleo", "gas", "energia", "mineria",
+        "vaca muerta", "gnl", "lng", "oleoducto", "gasoducto",
+    ]
+    electoral_noise = ["elecciones", "presupuesto 2027", "votar"]
+    if any(has_term(norm_title, w) for w in rigi_terms):
+      return True
+    if any(has_term(norm_title, w) for w in electoral_noise):
+      return False
+    return any(has_term(norm_text, w) for w in rigi_terms) and any(has_term(norm_title, w) for w in investment_context)
 
   if category == "Perspectiva de Género":
     terms = [
         "perspectiva de genero", "violencia de genero", "violencia machista", "feminism",
         "disidencia", "diversidad sexual", "lgbti", "lgbtiq", "trans", "travesti", "tareas de cuidado",
         "patriarcado", "femicidio", "aborto", "esi", "paridad de genero", "ni una menos", "8m",
+        "cupo laboral trans",
     ]
-    return any(has_term(norm_text, w) for w in terms)
+    return any(has_term(norm_title, w) for w in terms) or sum(1 for w in terms if has_term(norm_text, w)) >= 2
 
   if category == "UNCo (Fiske Menuco / Neuquén)":
     terms = [
@@ -535,9 +567,9 @@ def build_article(raw_item: dict, tag: str) -> dict | None:
 
   pub_ms, date_label = parse_pub_date(raw_item.get("pubDate", ""))
   snippet = (
-      real_desc[:165] + "..."
-      if len(real_desc) > 30
-      else f"Nota de {source_name} sobre {tag} en Río Negro y Neuquén."
+      real_desc[:SNIPPET_CHAR_LIMIT] + "..."
+      if len(real_desc) > SNIPPET_CHAR_LIMIT
+      else (real_desc if len(real_desc) > 30 else f"Nota de {source_name} sobre {tag} en Río Negro y Neuquén.")
   )
 
   return {

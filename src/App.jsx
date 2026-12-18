@@ -66,11 +66,12 @@ const DEFAULT_SALAS_CHAT_DOC_URL = [
 const MAX_MSG_LENGTH = 1000;
 const LIVE_CHAT_LIMIT = 150;
 const NEWS_CACHE_TTL_MS = 30 * 60 * 1000;
-const NEWS_RETENTION_MS = 45 * 24 * 60 * 60 * 1000;
-const NEWS_MAX_PER_AXIS = 10;
+const NEWS_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+const NEWS_MAX_PER_AXIS = 12;
 const NEWS_MAX_PER_SOURCE_AXIS = 2;
-const NEWS_MAX_PER_SOURCE_GLOBAL = 8;
+const NEWS_MAX_PER_SOURCE_GLOBAL = 10;
 const NEWS_LEAD_CHAR_LIMIT = 260;
+const NEWS_SNIPPET_CHAR_LIMIT = 300;
 const AUTO_ARCHIVE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const NEWS_STORAGE_KEY = "jifadecs_2027_rss_cache_v4";
 const ARCHIVE_CHECK_STORAGE_KEY = "jifadecs_2027_last_archive_check_v3";
@@ -182,8 +183,9 @@ const isValidGoogleUrl = (urlString) => {
 };
 
 const EXCLUDED_NEWS_URL_SEGMENTS = [
-  '/policiales/', '/policial/', '/deportes/', '/deporte/',
-  '/espectaculos/', '/espectaculo/', '/horoscopo/', '/farandula/',
+  '/policiales/', '/policial/', '/policia/', '/seguridad/', '/judiciales/',
+  '/deportes/', '/deporte/', '/espectaculos/', '/espectaculo/',
+  '/horoscopo/', '/farandula/', '/clima/', '/tiempo/',
   '/pais/', '/mundo/', '/internacionales/', '/internacional/'
 ];
 
@@ -333,27 +335,33 @@ const excludedOtherProvincesAndCities = [
   'tierra del fuego', 'ushuaia', 'rio grande', 'la pampa', 'santa rosa',
   'general pico', 'san luis', 'san juan', 'la rioja', 'catamarca',
   'santiago del estero', 'chaco', 'resistencia', 'formosa', 'misiones',
-  'posadas', 'corrientes', 'entre rios', 'parana'
+  'posadas', 'corrientes', 'entre rios', 'parana',
+  'patagones', 'carmen de patagones', 'puerto montt', 'osorno', 'temuco', 'chile'
 ];
 
 // Palabras prohibidas globales (evaluadas con limite de palabra para evitar falsos positivos como "aprobo" vs "robo")
 const globalExclusions = [
   'accidente', 'choque', 'choco', 'colision', 'siniestro vial', 'volco', 'vuelco',
   'muerto', 'fallecio', 'fallecido', 'fatal',
-  'policial', 'policiales', 'detenido', 'detenidos', 'detuvieron', 'comisaria', '911',
-  'robo', 'robos', 'robaron', 'asalto', 'asaltaron', 'hurto', 'fuga',
-  'allanaron', 'allanamiento', 'secuestraron', 'pedido de captura',
+  'policial', 'policiales', 'policia', 'gendarmeria', 'prefectura',
+  'detenido', 'detenidos', 'detuvieron', 'comisaria', '911',
+  'robo', 'robos', 'robaron', 'asalto', 'asaltaron', 'hurto', 'fuga', 'escapo', 'profugo',
+  'allanan', 'allanar', 'allanaron', 'allanamiento', 'secuestraron', 'pedido de captura',
   'machete', 'machetazos', 'golpear', 'disparo', 'balazo', 'tiroteo', 'armas', 'municiones',
-  'crimen', 'homicidio', 'autopsia', 'estafa', 'narcotrafico',
+  'crimen', 'homicidio', 'autopsia', 'estafa', 'narcotrafico', 'narco', 'narcomenudeo',
+  'estupefacientes', 'cocaina', 'marihuana', 'abuso infantil', 'abuso sexual',
+  'abusar', 'violar', 'violacion', 'condenado', 'condenaron', 'prision',
+  'prision preventiva', 'imputado', 'imputados', 'tobillera',
   'incendio', 'incendios', 'fuego arraso', 'controles sobre el fuego',
-  'pronostico del tiempo', 'alerta meteorologico', 'meteorologico',
+  'pronostico del tiempo', 'alerta meteorologico', 'meteorologico', 'tornado', 'temporal',
   'futbol', 'colapinto', 'superliga', 'copa libertadores', 'primera division',
   'torneo', 'campeonato', 'campeones', 'campeonas',
   'torneo apertura', 'torneo clausura', 'boca juniors', 'river plate', 'seleccion argentina',
   'papa francisco', 'vaticano', 'espectaculo', 'espectaculos', 'famosos', 'farandula',
   'horoscopo', 'gran hermano', 'quiniela', 'loteria', 'telekino',
+  'cajas navidenas', 'navidad solidaria', 'papa noel',
   'cayo al arroyo', 'cayo al canal', 'rescataron', 'ahogado', 'buscan a',
-  'ambulancia', 'herido', 'heridos', 'heridas', 'hospitalizaron'
+  'ambulancia', 'herido', 'heridos', 'heridas', 'lesionado', 'lesionados', 'lesionadas', 'hospitalizaron'
 ];
 
 const NEWS_WORD_REGEX_CACHE = new Map();
@@ -449,39 +457,63 @@ const matchesCategoryStrictly = (realTitle, realDesc, sourceName, category, urlS
   }
 
   if (category === 'Desigualdades Socio-Territoriales') {
-    const inequalityTerms = [
-      'pobreza', 'indigencia', 'desigualdad', 'alquiler', 'vivienda', 'viviendas', 'habitacional',
+    const titleOrCoreTerms = [
+      'pobreza', 'indigencia', 'desigualdad', 'alquiler', 'alquileres', 'vivienda', 'viviendas', 'habitacional',
       'barrio popular', 'barrios populares', 'toma de tierra', 'toma de tierras', 'asentamiento',
-      'tarifazo', 'tarifas', 'servicios basicos', 'vulnerabilidad', 'acceso al agua', 'agua potable',
-      'canasta basica', 'hacina', 'loteo', 'loteos', 'emergencia habitacional', 'neuquen habita',
-      'ipvu', 'ippv', 'desalojo', 'desalojos', 'comedor comunitario', 'comedores', 'cloacas',
-      'red de gas', 'transporte publico', 'boleto estudiantil', 'emergencia alimentaria'
+      'tarifazo', 'servicios basicos', 'acceso al agua', 'agua potable', 'canasta basica',
+      'hacina', 'loteo', 'loteos', 'emergencia habitacional', 'neuquen habita', 'ipvu', 'ippv',
+      'desalojo', 'desalojos', 'comedor comunitario', 'comedores comunitarios', 'cloacas',
+      'red de gas', 'boleto estudiantil', 'emergencia alimentaria', 'soluciones habitacionales'
     ];
-    return inequalityTerms.some(w => hasStrictNewsTerm(normText, w));
+    const supportTerms = ['tarifas', 'vulnerabilidad', 'transporte publico', 'obras publicas', 'infraestructura'];
+    return titleOrCoreTerms.some(w => hasStrictNewsTerm(normTitle, w)) || (
+      titleOrCoreTerms.some(w => hasStrictNewsTerm(normText, w)) &&
+      (supportTerms.some(w => hasStrictNewsTerm(normTitle, w)) || titleOrCoreTerms.filter(w => hasStrictNewsTerm(normText, w)).length >= 2)
+    );
   }
 
   if (category === 'Configuraciones y Reformas Laborales') {
-    const laborTerms = [
+    const strongLaborTerms = [
       'reforma laboral', 'precarizacion', 'despido', 'sindicato', 'gremio', 'gremios',
-      'trabajador', 'paritaria', 'paritarias', 'huelga', 'paro docente', 'convenio colectivo',
+      'paritaria', 'paritarias', 'huelga', 'paro', 'paro docente', 'convenio colectivo',
       'flexibilizacion', 'estabilidad laboral', 'preventivo de crisis', 'conflicto laboral',
-      'reclamo salarial', 'desdoblamiento salarial', 'ate', 'unter', 'aten', 'adunc', 'soyem'
+      'reclamo salarial', 'desdoblamiento salarial', 'juicio laboral', 'juicios laborales',
+      'pase a planta', 'aumento salarial', 'bono', 'descuentos sindicales',
+      'ate', 'unter', 'aten', 'adunc', 'soyem'
     ];
-    return laborTerms.some(w => hasStrictNewsTerm(normText, w));
+    const generalLaborTerms = ['trabajador', 'salarios', 'salarial', 'empleo', 'laboral', 'laborales'];
+    const electoralNoise = ['candidata', 'candidato', 'campana electoral', 'intendenta', 'elecciones'];
+    if (electoralNoise.some(w => hasStrictNewsTerm(normTitle, w)) && !strongLaborTerms.some(w => hasStrictNewsTerm(normTitle, w))) {
+      return false;
+    }
+    return strongLaborTerms.some(w => hasStrictNewsTerm(normTitle, w)) || (
+      strongLaborTerms.some(w => hasStrictNewsTerm(normText, w)) &&
+      generalLaborTerms.some(w => hasStrictNewsTerm(normText, w))
+    );
   }
 
   if (category === 'Políticas de Inversión (RIGI / Súper RIGI)') {
     const rigiTerms = ['rigi', 'super rigi', 'regimen de incentivo', 'grandes inversiones', 'adhesion al rigi'];
-    return rigiTerms.some(w => hasStrictNewsTerm(normText, w));
+    const investmentContext = [
+      'inversion', 'inversiones', 'proyecto', 'proyectos', 'aprobacion', 'aprobo',
+      'ley', 'senado', 'diputados', 'petroleo', 'gas', 'energia', 'mineria',
+      'vaca muerta', 'gnl', 'lng', 'oleoducto', 'gasoducto'
+    ];
+    const electoralNoise = ['elecciones', 'presupuesto 2027', 'votar'];
+    if (rigiTerms.some(w => hasStrictNewsTerm(normTitle, w))) return true;
+    if (electoralNoise.some(w => hasStrictNewsTerm(normTitle, w))) return false;
+    return rigiTerms.some(w => hasStrictNewsTerm(normText, w)) && investmentContext.some(w => hasStrictNewsTerm(normTitle, w));
   }
 
   if (category === 'Perspectiva de Género') {
     const genderTerms = [
       'perspectiva de genero', 'violencia de genero', 'violencia machista', 'feminism',
       'disidencia', 'diversidad sexual', 'lgbti', 'lgbtiq', 'trans', 'travesti', 'tareas de cuidado',
-      'patriarcado', 'femicidio', 'aborto', 'esi', 'paridad de genero', 'ni una menos', '8m'
+      'patriarcado', 'femicidio', 'aborto', 'esi', 'paridad de genero', 'ni una menos', '8m',
+      'cupo laboral trans'
     ];
-    return genderTerms.some(w => hasStrictNewsTerm(normText, w));
+    return genderTerms.some(w => hasStrictNewsTerm(normTitle, w)) ||
+      genderTerms.filter(w => hasStrictNewsTerm(normText, w)).length >= 2;
   }
 
   if (category === 'UNCo (Fiske Menuco / Neuquén)') {
@@ -1589,9 +1621,9 @@ const FadecsWorkspace = () => {
 
       const parsedMs = item.pubDate ? Date.parse(item.pubDate) : 0;
       const publishedAtMs = Number.isFinite(parsedMs) && parsedMs > 0 ? parsedMs : 0;
-      const displaySnippet = realDesc.length > 30
-        ? realDesc.slice(0, 165) + '...'
-        : `Nota de ${sourceName} sobre ${tag} en Río Negro y Neuquén.`;
+      const displaySnippet = realDesc.length > NEWS_SNIPPET_CHAR_LIMIT
+        ? realDesc.slice(0, NEWS_SNIPPET_CHAR_LIMIT) + '...'
+        : (realDesc.length > 30 ? realDesc : `Nota de ${sourceName} sobre ${tag} en Río Negro y Neuquén.`);
 
       return {
         id: createDeterministicHash(`${tag}-${cleanTitle}-${canonicalizeArticleUrl(directLink)}`),
