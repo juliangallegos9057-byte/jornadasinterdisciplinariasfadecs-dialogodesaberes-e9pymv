@@ -26,7 +26,7 @@ CKAN_SAIJ_API = "https://datos.jus.gob.ar/api/3/action/package_show?id=base-saij
 OUTPUT_DIR = "public/data"
 LIMITE_NORMAS_NACIONAL = 5000
 LIMITE_NORMAS_PROVINCIAL = 2000
-LIMITE_ULTIMAS_GOBIERNO_ACTUAL = 80
+LIMITE_ULTIMAS_GOBIERNO_ACTUAL = 120
 PERIODO_GOBIERNO_ACTUAL = "Javier Milei (2023-Presente)"
 
 
@@ -163,6 +163,8 @@ def clasificar_categoria_norma(tipo_norma, titulo_resumido="", titulo_sumario=""
   )
   if (
       "necesidad y urgencia" in texto_comp
+      or "articulo 99 inciso 3" in texto_comp
+      or "art. 99 inc. 3" in texto_comp
       or re.search(r"\bdnu\b", tipo_norm)
       or re.search(r"\bdnu\b", normalizar_texto(str(titulo_resumido or "")))
   ):
@@ -219,7 +221,41 @@ def generar_infoleg_ultimas(registros, ruta_salida):
     })
 
   recientes.sort(key=lambda item: (item["fecha_orden"], item["id_norma"]), reverse=True)
-  recientes = recientes[:LIMITE_ULTIMAS_GOBIERNO_ACTUAL]
+
+  # Seleccionar garantizando diversidad por tipo normativo para que Disposiciones/Resoluciones
+  # de los ultimos dias no desplacen por completo a DNU, Leyes y Decretos.
+  cupos_por_tipo = {
+      "DNU": 30,
+      "Ley": 20,
+      "Decreto": 30,
+      "Resolución": 30,
+      "Disposición": 25,
+      "Otra norma": 10,
+  }
+  seleccionadas = []
+  usados = set()
+  conteo_tipo = {}
+
+  for item in recientes:
+    cat = item["categoria_norma"]
+    limite_cat = cupos_por_tipo.get(cat, 10)
+    if conteo_tipo.get(cat, 0) < limite_cat:
+      seleccionadas.append(item)
+      usados.add(item["id_norma"])
+      conteo_tipo[cat] = conteo_tipo.get(cat, 0) + 1
+      if len(seleccionadas) >= LIMITE_ULTIMAS_GOBIERNO_ACTUAL:
+        break
+
+  if len(seleccionadas) < LIMITE_ULTIMAS_GOBIERNO_ACTUAL:
+    for item in recientes:
+      if item["id_norma"] not in usados:
+        seleccionadas.append(item)
+        usados.add(item["id_norma"])
+        if len(seleccionadas) >= LIMITE_ULTIMAS_GOBIERNO_ACTUAL:
+          break
+
+  seleccionadas.sort(key=lambda item: (item["fecha_orden"], item["id_norma"]), reverse=True)
+  recientes = seleccionadas[:LIMITE_ULTIMAS_GOBIERNO_ACTUAL]
 
   counts_by_type = {}
   for item in recientes:

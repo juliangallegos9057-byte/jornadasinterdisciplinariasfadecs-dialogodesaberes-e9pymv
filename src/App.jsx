@@ -948,7 +948,7 @@ const FadecsWorkspace = () => {
   const [infolegLatestMeta, setInfolegLatestMeta] = useState({ updatedAt: '', countsByType: {}, total: 0 });
   const [infolegLatestLoaded, setInfolegLatestLoaded] = useState(false);
   const [loadingInfolegLatest, setLoadingInfolegLatest] = useState(false);
-  const [isLatestNormsOpen, setIsLatestNormsOpen] = useState(false);
+  const [isLatestNormsOpen, setIsLatestNormsOpen] = useState(true);
   const [latestNormTypeFilter, setLatestNormTypeFilter] = useState('Todas');
   const [latestNormWindowDays, setLatestNormWindowDays] = useState(0);
 
@@ -965,7 +965,7 @@ const FadecsWorkspace = () => {
     if (infolegLatestLoaded || loadingInfolegLatest) return;
     setLoadingInfolegLatest(true);
     try {
-      const res = await fetch('/data/infoleg-ultimas.json');
+      const res = await fetch('/data/infoleg-ultimas.json', { cache: 'no-cache' });
       if (res.ok) {
         const data = await res.json();
         const items = Array.isArray(data?.items) ? data.items : [];
@@ -1995,8 +1995,6 @@ const FadecsWorkspace = () => {
     const matchType =
       latestNormTypeFilter === 'Todas' ||
       item.categoryType === latestNormTypeFilter;
-    const matchAxis =
-      selectedGazetteAxis === 'Todas' || item.axis === selectedGazetteAxis;
     let matchWindow = true;
     if (latestNormWindowDays > 0 && item.sortDate) {
       const normMs = Date.parse(item.sortDate);
@@ -2005,7 +2003,7 @@ const FadecsWorkspace = () => {
         matchWindow = normMs >= cutoff;
       }
     }
-    return matchType && matchAxis && matchWindow;
+    return matchType && matchWindow;
   });
 
   const filteredNorms = combinedGazetteNorms.filter((item) => {
@@ -2347,7 +2345,7 @@ const FadecsWorkspace = () => {
                     </p>
                   ) : (
                     <div className="max-h-96 overflow-y-auto pr-1 grid grid-cols-1 md:grid-cols-2 gap-3">
-                      {filteredLatestNorms.slice(0, 30).map((item) => {
+                      {filteredLatestNorms.slice(0, 60).map((item) => {
                         const normMs = item.sortDate ? Date.parse(item.sortDate) : NaN;
                         const isVeryRecent = Number.isFinite(normMs) && (Date.now() - normMs) <= 14 * 24 * 60 * 60 * 1000;
                         const isDnu = item.categoryType === 'DNU';
